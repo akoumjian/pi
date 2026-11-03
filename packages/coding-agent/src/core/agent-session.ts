@@ -791,13 +791,14 @@ export class AgentSession {
 		return this._nestedToolCalls.execute(parentToolCallId, name, args, options);
 	}
 
-	/** Estimate provider-visible context, substituting the exact run-scoped forced prompt when present. */
+	/** Conservatively estimate provider-visible context, including an exact run-scoped forced prompt. */
 	private _estimateProviderProjectionTokens(
 		projection: SessionProjection,
 		branchEntries = this.sessionManager.getBranch(),
 	): number {
+		const usageBackedTokens = estimateProjectedContextTokens(projection, branchEntries).tokens;
 		const forced = this._runSystemPromptOptions?.forceSystemPrompt;
-		if (forced === undefined) return estimateProjectedContextTokens(projection, branchEntries).tokens;
+		if (forced === undefined) return usageBackedTokens;
 
 		const current = getCurrentSystemMessage(projection.messages);
 		const toolsAdded = current?.toolsAdded?.filter((tool) => !this._hiddenDeclarations.has(tool.name));
@@ -807,13 +808,13 @@ export class AgentSession {
 			...(toolsAdded && toolsAdded.length > 0 ? { toolsAdded } : {}),
 			timestamp: current?.timestamp ?? Date.now(),
 		};
-		return (
+		const forcedPromptTokens =
 			estimateTokens(forcedHead) +
 			projection.messages.reduce(
 				(tokens, message) => tokens + (message.role === "system" ? 0 : estimateTokens(message)),
 				0,
-			)
-		);
+			);
+		return Math.max(usageBackedTokens, forcedPromptTokens);
 	}
 
 	/** Whether `projection`, the current session projection, exceeds the compaction threshold of `model`. */
@@ -1196,7 +1197,13 @@ export class AgentSession {
 		const deferred = this._deferredSettledActions.splice(0);
 		if (deferred.length > 0) {
 			try {
-				for (const action of deferred) await action();
+				for (const action of deferred) {
+					try {
+						await action();
+					} catch {
+						// Deferred callers own their rejection. Keep the completed run and later FIFO actions isolated.
+					}
+				}
 			} finally {
 				this._resolveIdleWaitIfIdle();
 			}
@@ -2500,8 +2507,16 @@ export class AgentSession {
 			}
 		} else if (options?.triggerTurn) {
 			if (this._isEmittingAgentSettled) {
-				this._deferredSettledActions.push(async () => await this.sendCustomMessage(message, options));
-				return;
+				return new Promise<void>((resolve, reject) => {
+					this._deferredSettledActions.push(async () => {
+						try {
+							await this.sendCustomMessage(message, options);
+							resolve();
+						} catch (error) {
+							reject(error);
+						}
+					});
+				});
 			}
 			await this._startRun({ messageType: "custom", message: appMessage });
 		} else if (this.isStreaming) {
@@ -3230,6 +3245,16 @@ export class AgentSession {
 			// Persistently omit the selected final attempt before post-run recovery compaction.
 			this._overflowRecoveryAttempted = true;
 			this._omitRecoveryAttempt(assistantMessage);
+			// A resumed truncated attempt can be the only unsafe context. If omission makes the
+			// physical projection fit, proceed to the final request barrier without inventing
+			// a compaction failure for history that has nothing left to summarize (#11227).
+			if (
+				failClosed &&
+				compactionModel &&
+				!this._exceedsCompactionThreshold(compactionModel, this.sessionManager.buildSessionProjection())
+			) {
+				return false;
+			}
 			const retry = await this._runAutoCompaction("overflow", willRetry, { model: compactionModel, failClosed });
 			if (retry) this._failedResponse = assistantMessage;
 			return retry;

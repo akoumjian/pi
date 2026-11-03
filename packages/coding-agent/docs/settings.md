@@ -79,6 +79,8 @@ CLI tool options override this setting for one invocation. `--tools` with only `
 
 Compaction token values must be non-negative safe integers. Each value resolves independently from the matching model override, then the ordinary compaction setting, then the built-in default. Project and user objects merge before model lookup.
 
+For a physical model with a positive known context window, the resolved values are safety ceilings: effective `reserveTokens` is at most one quarter of the window, and effective `keepRecentTokens` is at most half of the window remaining after that reserve. These caps apply equally to explicit global and model-override values; lower configured values are honored. Unknown or nonpositive context windows leave the resolved values unchanged.
+
 See [Compaction Reference](compaction.md) for trigger, summarization, and validation behavior.
 
 ### Branch summaries

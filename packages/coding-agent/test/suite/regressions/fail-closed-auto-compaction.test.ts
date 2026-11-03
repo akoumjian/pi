@@ -1,7 +1,7 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { type AssistantMessage, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHarness, getUserTexts, type Harness } from "../harness.ts";
 
 function largeTool(chars = 8000): AgentTool {
@@ -66,6 +66,7 @@ describe("fail-closed automatic compaction", () => {
 	const harnesses: Harness[] = [];
 
 	afterEach(() => {
+		vi.restoreAllMocks();
 		while (harnesses.length > 0) harnesses.pop()?.cleanup();
 	});
 
@@ -426,6 +427,75 @@ describe("fail-closed automatic compaction", () => {
 		expect(harness.eventsOfType("agent_start")).toHaveLength(0);
 	});
 
+	it("isolates a failing deferred custom wake and runs the later deferred prompt", async () => {
+		let attempts = 0;
+		let armed = false;
+		let deferredPrompt: Promise<void> | undefined;
+		let sessionRef: Harness["session"] | undefined;
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 2600, maxTokens: 100 }],
+			settings: {
+				compaction: { enabled: true, reserveTokens: 400, keepRecentTokens: 400 },
+				retry: { enabled: false },
+			},
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", (event) => {
+						attempts++;
+						if (attempts <= 2) return { cancel: true };
+						return {
+							compaction: {
+								summary: "recovered deferred history",
+								firstKeptEntryId: event.preparation.firstKeptEntryId,
+								tokensBefore: event.preparation.tokensBefore,
+							},
+						};
+					});
+					pi.on("agent_settled", () => {
+						if (!armed) return;
+						armed = false;
+						pi.sendMessage({ customType: "wake", content: "WAKE-UP", display: false }, { triggerTurn: true });
+						deferredPrompt = sessionRef!.prompt("DEFERRED-PROMPT");
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		sessionRef = harness.session;
+		const sendCustomSpy = vi.spyOn(harness.session, "sendCustomMessage");
+		const extensionErrors: Array<{ event: string; error: string }> = [];
+		(
+			harness.session as unknown as {
+				_extensionRunner: { onError(listener: (error: { event: string; error: string }) => void): void };
+			}
+		)._extensionRunner.onError((error) => extensionErrors.push({ event: error.event, error: error.error }));
+		harness.setResponses([
+			fauxAssistantMessage(`old-history:${"a".repeat(2500)}`),
+			fauxAssistantMessage(`recent completed response:${"x".repeat(3000)}`),
+			fauxAssistantMessage("deferred prompt answered"),
+		]);
+
+		await harness.session.prompt("seed");
+		armed = true;
+		await expect(harness.session.prompt("start")).resolves.toBeUndefined();
+		expect(deferredPrompt).toBeDefined();
+		await expect(deferredPrompt!).resolves.toBeUndefined();
+		const deferredCustomPromise = sendCustomSpy.mock.results[0]?.value as Promise<void> | undefined;
+		expect(deferredCustomPromise).toBeDefined();
+		await expect(deferredCustomPromise!).rejects.toThrow("Compaction cancelled");
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		expect(attempts).toBe(3);
+		expect(harness.faux.state.callCount).toBe(3);
+		expect(getUserTexts(harness)).toEqual(["DEFERRED-PROMPT"]);
+		expect(extensionErrors).toEqual([{ event: "send_message", error: "Compaction cancelled" }]);
+		const entries = JSON.stringify(harness.sessionManager.getEntries());
+		expect(entries).toContain("seed");
+		expect(entries).toContain("start");
+		expect(entries).not.toContain("WAKE-UP");
+		expect(harness.session.getLastAssistantText()).toBe("deferred prompt answered");
+	});
+
 	it("clears first-request barrier failure state after session.abort so a later prompt recovers", async () => {
 		let attempts = 0;
 		const harness = await createHarness({
@@ -609,7 +679,59 @@ describe("fail-closed automatic compaction", () => {
 		expect(harness.getPendingResponseCount()).toBe(2);
 	});
 
-	it("sizes a forced system prompt in the barrier and prospective compaction", async () => {
+	it("retains usage-backed barrier sizing when a forced system prompt is active", async () => {
+		let compactions = 0;
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 2600, maxTokens: 100 }],
+			settings: {
+				compaction: { enabled: true, reserveTokens: 400, keepRecentTokens: 1 },
+				retry: { enabled: false },
+			},
+			tools: [],
+			extensionFactories: [
+				(pi) => {
+					pi.on("before_agent_start", (event) => ({ systemPrompt: `${event.systemPrompt}\nforced` }));
+					pi.on("session_before_compact", (event) => {
+						compactions++;
+						return {
+							compaction: {
+								summary: "tiny summary",
+								firstKeptEntryId: event.preparation.firstKeptEntryId,
+								tokensBefore: event.preparation.tokensBefore,
+							},
+						};
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		const model = harness.getModel();
+		for (const [label, tokens] of [
+			["你好世界".repeat(60), 1200],
+			["继续工作".repeat(60), 2150],
+		] as const) {
+			harness.sessionManager.appendMessage({ role: "user", content: label, timestamp: Date.now() - 2 });
+			const assistant = fauxAssistantMessage(label, { timestamp: Date.now() - 1 });
+			harness.sessionManager.appendMessage({
+				...assistant,
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: { ...assistant.usage, input: tokens, totalTokens: tokens },
+			});
+		}
+		harness.session.refreshContext();
+		harness.setResponses([fauxAssistantMessage("answered after usage-backed compaction")]);
+
+		await harness.session.prompt(`next ${"q".repeat(2000)}`);
+
+		expect(compactions).toBe(1);
+		expect(harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction")).toHaveLength(1);
+		expect(harness.faux.state.callCount).toBe(1);
+		expect(harness.session.getLastAssistantText()).toBe("answered after usage-backed compaction");
+	});
+
+	it("rejects a larger forced system prompt in the barrier and prospective compaction", async () => {
 		const forcedPrompt = `large forced prompt:${"z".repeat(12_000)}`;
 		const harness = await createHarness({
 			models: [{ id: "faux-1", contextWindow: 2600, maxTokens: 100 }],
