@@ -267,11 +267,11 @@ async function main() {
 		stderr += data.toString();
 	});
 
-	await new Promise((resolve) => setTimeout(resolve, 500));
-	if (agent.exitCode !== null) {
-		console.error(`Agent exited immediately. Stderr:\n${stderr}`);
-		process.exit(1);
-	}
+	let resolveRpcReady = () => {};
+	const rpcReady = new Promise<void>((resolve) => {
+		resolveRpcReady = resolve;
+	});
+	let rpcReadySeen = false;
 
 	// -- TUI setup --
 
@@ -526,6 +526,14 @@ async function main() {
 			return;
 		}
 
+		if (data.type === "rpc_ready" && Object.keys(data).length === 1) {
+			if (!rpcReadySeen) {
+				rpcReadySeen = true;
+				resolveRpcReady();
+			}
+			return;
+		}
+
 		if (data.type === "response" && !data.success) {
 			outputLog.append(`${RED}[error]${RESET} ${data.command}: ${data.error}`);
 			tui.requestRender();
@@ -612,6 +620,11 @@ async function main() {
 		if (!trimmed) return;
 
 		promptInput.input.setValue("");
+		if (!rpcReadySeen) {
+			outputLog.append(`${YELLOW}[starting]${RESET} Wait for RPC readiness before sending a prompt.`);
+			tui.requestRender();
+			return;
+		}
 
 		if (handleSlashCommand(trimmed)) {
 			outputLog.append(`${GREEN}${BOLD}You:${RESET} ${trimmed}`);
@@ -648,11 +661,15 @@ async function main() {
 	// -- Start --
 
 	outputLog.append(`${BOLD}RPC Chat${RESET}`);
+	outputLog.append(`${DIM}Waiting for RPC readiness...${RESET}`);
 	outputLog.append(`${DIM}Type a message and press Enter. Esc to abort or exit. Ctrl+D to quit.${RESET}`);
 	outputLog.append(`${DIM}Slash commands: /select /confirm /input /editor${RESET}`);
 	outputLog.append("");
 
 	tui.start();
+	await rpcReady;
+	outputLog.append(`${DIM}Agent ready.${RESET}`);
+	tui.requestRender();
 }
 
 main().catch((err) => {

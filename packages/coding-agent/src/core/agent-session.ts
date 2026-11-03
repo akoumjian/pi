@@ -2116,8 +2116,16 @@ export class AgentSession {
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<void> {
 		if (this._isEmittingAgentSettled) {
-			this._deferredSettledActions.push(async () => await this.prompt(text, options));
-			return;
+			return new Promise<void>((resolve, reject) => {
+				this._deferredSettledActions.push(async () => {
+					try {
+						await this.prompt(text, options);
+						resolve();
+					} catch (error) {
+						reject(error);
+					}
+				});
+			});
 		}
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		const preflightResult = options?.preflightResult;
