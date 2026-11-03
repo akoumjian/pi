@@ -14,6 +14,7 @@ const rpcIo = vi.hoisted(() => ({
 
 vi.mock("../../../src/core/output-guard.js", () => ({
 	flushRawStdout: vi.fn(async () => {}),
+	registerRawOutputFailureHandler: vi.fn(() => () => {}),
 	takeOverStdout: vi.fn(),
 	waitForRawStdoutBackpressure: vi.fn(async () => {}),
 	writeRawStdout: (line: string) => {
@@ -99,6 +100,7 @@ async function startRpcHarness(extension: (pi: ExtensionAPI) => void): Promise<{
 	try {
 		void runRpcMode(createRuntimeHost(harness));
 		await vi.waitFor(() => expect(rpcIo.lineHandler).toBeDefined());
+		await vi.waitFor(() => expect(parseOutputLines()).toContainEqual({ type: "rpc_ready" }));
 	} catch (error) {
 		cleanup();
 		throw error;
