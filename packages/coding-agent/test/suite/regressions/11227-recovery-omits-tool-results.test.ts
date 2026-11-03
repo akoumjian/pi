@@ -70,10 +70,17 @@ describe("issue #11227 recovery omits tool results with their tool call", () => 
 			},
 		]);
 
-		await harness.session.prompt("continue");
+		await expect(harness.session.prompt("continue")).rejects.toThrow(
+			"Context exceeds the provider budget but cannot be compacted",
+		);
 
-		const requestRoles = requestMessages.map((message) => message.role);
-		expect(requestRoles).not.toContain("toolResult");
-		expect(requestMessages.some((m) => m.role === "assistant" && m.stopReason === "length")).toBe(false);
+		expect(requestMessages).toEqual([]);
+		expect(harness.faux.state.callCount).toBe(0);
+		const projectedMessages = harness.sessionManager.buildSessionProjection().messages;
+		const projectedRoles = projectedMessages.map((message) => message.role);
+		expect(projectedRoles).not.toContain("toolResult");
+		expect(projectedMessages.some((message) => message.role === "assistant" && message.stopReason === "length")).toBe(
+			false,
+		);
 	});
 });

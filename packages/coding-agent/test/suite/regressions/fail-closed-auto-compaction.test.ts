@@ -2,7 +2,7 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { type AssistantMessage, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it } from "vitest";
-import { createHarness, type Harness } from "../harness.ts";
+import { createHarness, getUserTexts, type Harness } from "../harness.ts";
 
 function largeTool(chars = 8000): AgentTool {
 	return {
@@ -21,6 +21,45 @@ async function seedToolLoop(harness: Harness): Promise<void> {
 	await harness.session.prompt("seed old history");
 	await harness.session.prompt("seed recent history");
 	await harness.session.prompt("run the large tool").catch(() => undefined);
+}
+
+function seedPrePromptUsage(harness: Harness, totalTokens = 3000): void {
+	const model = harness.getModel();
+	harness.sessionManager.appendMessage({ role: "user", content: "old prompt", timestamp: Date.now() - 2 });
+	const oldAssistant = fauxAssistantMessage("old response", { timestamp: Date.now() - 1 });
+	harness.sessionManager.appendMessage({
+		...oldAssistant,
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
+		usage: { ...oldAssistant.usage, input: totalTokens, totalTokens },
+	});
+	harness.session.refreshContext();
+}
+
+function seedUnsafePersisted(harness: Harness): void {
+	const model = harness.getModel();
+	const now = Date.now();
+	harness.sessionManager.appendMessage({ role: "user", content: "inspect", timestamp: now - 3000 });
+	const assistantId = harness.sessionManager.appendMessage({
+		...fauxAssistantMessage(fauxToolCall("read", { path: "large.txt" }, { id: "call-1" }), {
+			stopReason: "toolUse",
+			timestamp: now - 2000,
+		}),
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
+	});
+	harness.sessionManager.appendMessage({
+		role: "toolResult",
+		toolCallId: "call-1",
+		toolName: "read",
+		content: [{ type: "text", text: "x".repeat(9600) }],
+		isError: false,
+		timestamp: now - 1000,
+	});
+	harness.sessionManager.appendCompaction("unsafe earlier summary", assistantId, 3000, {}, true);
+	harness.session.agent.state.messages = harness.sessionManager.buildSessionProjection().messages;
 }
 
 describe("fail-closed automatic compaction", () => {
@@ -73,23 +112,19 @@ describe("fail-closed automatic compaction", () => {
 			],
 		});
 		harnesses.push(harness);
-		const model = harness.getModel();
-		harness.sessionManager.appendMessage({ role: "user", content: "old prompt", timestamp: Date.now() - 2 });
-		const oldAssistant = fauxAssistantMessage("old response", { timestamp: Date.now() - 1 });
-		harness.sessionManager.appendMessage({
-			...oldAssistant,
-			api: model.api,
-			provider: model.provider,
-			model: model.id,
-			usage: { ...oldAssistant.usage, input: 3000, totalTokens: 3000 },
-		});
-		harness.session.refreshContext();
+		seedPrePromptUsage(harness);
 		harness.setResponses([fauxAssistantMessage("must not run")]);
+		const dispositions: string[] = [];
 
-		await harness.session.prompt("new prompt");
+		await expect(
+			harness.session.prompt("new prompt", { preflightResult: (disposition) => dispositions.push(disposition) }),
+		).rejects.toThrow("Compaction cancelled");
 
 		expect(compactionAttempts).toBe(1);
+		expect(dispositions).toEqual([]);
+		expect(getUserTexts(harness)).not.toContain("new prompt");
 		expect(harness.faux.state.callCount).toBe(0);
+		expect(harness.eventsOfType("agent_start")).toHaveLength(0);
 		expect(harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction")).toEqual([]);
 	});
 
@@ -182,8 +217,9 @@ describe("fail-closed automatic compaction", () => {
 		});
 	});
 
-	it("does not auto-retry queued follow-up work after post-run compaction fails", async () => {
+	it("delivers agent_before_settle after failure but defers queued and hook-produced continuation", async () => {
 		let queued = false;
+		let settleCalls = 0;
 		const harness = await createHarness({
 			models: [{ id: "faux-1", contextWindow: 2600, maxTokens: 100 }],
 			settings: { compaction: { enabled: true, reserveTokens: 400, keepRecentTokens: 400 } },
@@ -196,6 +232,15 @@ describe("fail-closed automatic compaction", () => {
 							pi.sendUserMessage("queued after failure", { deliverAs: "followUp" });
 						}
 					});
+					pi.on("agent_before_settle", () => {
+						settleCalls++;
+						return {
+							entries: [
+								{ type: "custom_message", customType: "failure-observer", content: "observed", display: false },
+							],
+							continue: true,
+						};
+					});
 				},
 			],
 		});
@@ -207,8 +252,12 @@ describe("fail-closed automatic compaction", () => {
 
 		await harness.session.prompt("start");
 
+		expect(settleCalls).toBe(1);
 		expect(harness.faux.state.callCount).toBe(1);
 		expect(harness.getPendingResponseCount()).toBe(1);
+		expect(harness.sessionManager.getEntries()).toContainEqual(
+			expect.objectContaining({ type: "custom_message", customType: "failure-observer" }),
+		);
 		expect(harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction")).toEqual([]);
 	});
 
@@ -349,5 +398,259 @@ describe("fail-closed automatic compaction", () => {
 		expect(harness.faux.state.callCount).toBe(4);
 		expect(harness.session.getLastAssistantText()).toBe("answered after safe recovery");
 		expect(harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction")).toHaveLength(1);
+	});
+
+	it("rejects a triggered custom message when pre-prompt compaction fails", async () => {
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 2600, maxTokens: 100 }],
+			settings: { compaction: { enabled: true, reserveTokens: 400, keepRecentTokens: 1 } },
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", () => ({ cancel: true }));
+				},
+			],
+		});
+		harnesses.push(harness);
+		seedPrePromptUsage(harness);
+		harness.setResponses([fauxAssistantMessage("must not run")]);
+
+		await expect(
+			harness.session.sendCustomMessage(
+				{ customType: "probe", content: "CUSTOM-TRIGGER", display: true },
+				{ triggerTurn: true },
+			),
+		).rejects.toThrow("Compaction cancelled");
+
+		expect(JSON.stringify(harness.sessionManager.getEntries())).not.toContain("CUSTOM-TRIGGER");
+		expect(harness.faux.state.callCount).toBe(0);
+		expect(harness.eventsOfType("agent_start")).toHaveLength(0);
+	});
+
+	it("clears first-request barrier failure state after session.abort so a later prompt recovers", async () => {
+		let attempts = 0;
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 2600, maxTokens: 100 }],
+			settings: { compaction: { enabled: true, reserveTokens: 400, keepRecentTokens: 1 } },
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", async (event) => {
+						attempts++;
+						if (attempts === 1) {
+							void harness.session.abort();
+							if (!event.signal.aborted) {
+								await new Promise<void>((resolve) =>
+									event.signal.addEventListener("abort", () => resolve(), { once: true }),
+								);
+							}
+							return undefined;
+						}
+						return {
+							compaction: {
+								summary: "recovered",
+								firstKeptEntryId: event.preparation.firstKeptEntryId,
+								tokensBefore: event.preparation.tokensBefore,
+							},
+						};
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		seedUnsafePersisted(harness);
+		harness.setResponses([fauxAssistantMessage("answered after abort")]);
+
+		await harness.session.prompt("first prompt").catch(() => undefined);
+		expect((harness.session as unknown as { _nextTurnCompactionFailed: boolean })._nextTurnCompactionFailed).toBe(
+			false,
+		);
+		await harness.session.prompt("second prompt");
+
+		expect(attempts).toBe(2);
+		expect(getUserTexts(harness)).toContain("second prompt");
+		expect(harness.faux.state.callCount).toBe(1);
+		expect(harness.session.getLastAssistantText()).toBe("answered after abort");
+	});
+
+	it("clears next-turn barrier failure state after session.abort so a later prompt recovers", async () => {
+		let attempts = 0;
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 2600, maxTokens: 100 }],
+			settings: { compaction: { enabled: true, reserveTokens: 400, keepRecentTokens: 400 } },
+			tools: [largeTool()],
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", async (event) => {
+						attempts++;
+						if (attempts === 1) {
+							void harness.session.abort();
+							if (!event.signal.aborted) {
+								await new Promise<void>((resolve) =>
+									event.signal.addEventListener("abort", () => resolve(), { once: true }),
+								);
+							}
+							return undefined;
+						}
+						return {
+							compaction: {
+								summary: "recovered",
+								firstKeptEntryId: event.preparation.firstKeptEntryId,
+								tokensBefore: event.preparation.tokensBefore,
+							},
+						};
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage(`old-history:${"a".repeat(800)}`),
+			fauxAssistantMessage(`recent-history:${"b".repeat(800)}`),
+			fauxAssistantMessage(fauxToolCall("large_result", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage("answered later"),
+		]);
+
+		await seedToolLoop(harness);
+		expect((harness.session as unknown as { _nextTurnCompactionFailed: boolean })._nextTurnCompactionFailed).toBe(
+			false,
+		);
+		await harness.session.prompt("later prompt");
+
+		expect(attempts).toBe(2);
+		expect(getUserTexts(harness)).toContain("later prompt");
+		expect(harness.faux.state.callCount).toBe(4);
+		expect(harness.session.getLastAssistantText()).toBe("answered later");
+	});
+
+	it("allows a first prompt on an 8k model with default compaction ceilings", async () => {
+		const harness = await createHarness({ models: [{ id: "faux-1", contextWindow: 8192, maxTokens: 1000 }] });
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("hello back")]);
+
+		await harness.session.prompt("hi");
+
+		expect(harness.settingsManager.getCompactionSettings(harness.getModel())).toEqual({
+			enabled: true,
+			reserveTokens: 2048,
+			keepRecentTokens: 3072,
+		});
+		expect(harness.faux.state.callCount).toBe(1);
+		expect(harness.eventsOfType("compaction_start")).toHaveLength(0);
+	});
+
+	it("compacts usable history on an 8k model with default compaction ceilings", async () => {
+		let preparationSettings: unknown;
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 8192, maxTokens: 1000 }],
+			tools: [],
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", (event) => {
+						preparationSettings = event.preparation.settings;
+						return {
+							compaction: {
+								summary: "small-window summary",
+								firstKeptEntryId: event.preparation.firstKeptEntryId,
+								tokensBefore: event.preparation.tokensBefore,
+							},
+						};
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		const model = harness.getModel();
+		for (const label of ["one", "two", "three", "four", "five"]) {
+			harness.sessionManager.appendMessage({ role: "user", content: label.repeat(4000), timestamp: Date.now() - 2 });
+			const assistant = fauxAssistantMessage(label.repeat(4000), { timestamp: Date.now() - 1 });
+			harness.sessionManager.appendMessage({
+				...assistant,
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: { ...assistant.usage, input: 7000, totalTokens: 7000 },
+			});
+		}
+		harness.session.refreshContext();
+		harness.setResponses([fauxAssistantMessage("continued")]);
+
+		await harness.session.prompt("next");
+
+		expect(preparationSettings).toEqual({ enabled: true, reserveTokens: 2048, keepRecentTokens: 3072 });
+		expect(harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction")).toHaveLength(1);
+		expect(harness.faux.state.callCount).toBe(1);
+		expect(harness.session.getLastAssistantText()).toBe("continued");
+	});
+
+	it("reports agent_end willRetry false when a barrier failure suppresses retry", async () => {
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 2600, maxTokens: 100 }],
+			settings: {
+				compaction: { enabled: true, reserveTokens: 400, keepRecentTokens: 400 },
+				retry: { enabled: true, maxRetries: 1, baseDelayMs: 1 },
+			},
+			tools: [largeTool(6800)],
+		});
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage(`old-history:${"a".repeat(800)}`),
+			fauxAssistantMessage(`recent-history:${"b".repeat(800)}`),
+			fauxAssistantMessage(fauxToolCall("large_result", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "503 service unavailable" }),
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "503 service unavailable" }),
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "503 service unavailable" }),
+			fauxAssistantMessage("must not run"),
+		]);
+
+		await seedToolLoop(harness);
+
+		expect(harness.eventsOfType("agent_end").at(-1)).toMatchObject({ willRetry: false });
+		expect(harness.eventsOfType("auto_retry_start")).toHaveLength(0);
+		expect(harness.faux.state.callCount).toBe(5);
+		expect(harness.getPendingResponseCount()).toBe(2);
+	});
+
+	it("sizes a forced system prompt in the barrier and prospective compaction", async () => {
+		const forcedPrompt = `large forced prompt:${"z".repeat(12_000)}`;
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 2600, maxTokens: 100 }],
+			settings: { compaction: { enabled: true, reserveTokens: 400, keepRecentTokens: 1 } },
+			extensionFactories: [
+				(pi) => {
+					pi.on("before_agent_start", () => ({ systemPrompt: forcedPrompt }));
+					pi.on("session_before_compact", (event) => ({
+						compaction: {
+							summary: "tiny summary",
+							firstKeptEntryId: event.preparation.firstKeptEntryId,
+							tokensBefore: event.preparation.tokensBefore,
+						},
+					}));
+				},
+			],
+		});
+		harnesses.push(harness);
+		const model = harness.getModel();
+		for (const label of ["old", "recent"]) {
+			harness.sessionManager.appendMessage({ role: "user", content: label.repeat(800), timestamp: Date.now() - 2 });
+			const assistant = fauxAssistantMessage(label.repeat(800), { timestamp: Date.now() - 1 });
+			harness.sessionManager.appendMessage({
+				...assistant,
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: { ...assistant.usage, input: 1000, totalTokens: 1000 },
+			});
+		}
+		harness.session.refreshContext();
+		harness.setResponses([fauxAssistantMessage("must not run")]);
+
+		await harness.session.prompt("next");
+
+		expect(harness.faux.state.callCount).toBe(0);
+		expect(harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction")).toEqual([]);
+		expect(harness.eventsOfType("compaction_end").at(-1)).toMatchObject({
+			aborted: false,
+			result: undefined,
+			errorMessage: expect.stringContaining("still exceeds the provider budget"),
+		});
 	});
 });

@@ -40,13 +40,9 @@ describe("AgentSession virtual models", () => {
 		const requests: ModelRouteRequest[] = [];
 		const harness = await createHarness({
 			...options,
-			// Tiny routed models cannot fit the default 16k compaction reserve. Keep compaction
-			// off in routing-only tests and enable it when a test supplies compaction settings.
-			settings: options.settings?.compaction
-				? { ...options.settings, compaction: { enabled: true, ...options.settings.compaction } }
-				: { ...options.settings, compaction: { enabled: false } },
+			settings: options.settings,
 			models: [
-				{ id: "small", contextWindow: 1000 },
+				{ id: "small", contextWindow: 8000 },
 				{ id: "large", contextWindow: 50_000, maxTokens: 4000, reasoning: true },
 			],
 			tools: [echoTool],
@@ -58,7 +54,7 @@ describe("AgentSession virtual models", () => {
 						id: "auto",
 						name: "Auto",
 						thinkingLevels: ["low", "high"],
-						contextWindow: 1000,
+						contextWindow: 8000,
 						route(request, ctx) {
 							requests.push(request);
 							return route(request, ctx);
@@ -224,7 +220,7 @@ describe("AgentSession virtual models", () => {
 		harness.setResponses([fauxAssistantMessage("short answer"), fauxAssistantMessage("long answer")]);
 		await harness.session.prompt("hello");
 
-		// About 20k tokens exceed the virtual model's declared 1k window but fit the large model's 50k.
+		// About 20k tokens exceed the virtual model's declared 8k window but fit the large model's 50k.
 		await harness.session.prompt("x".repeat(80_000));
 
 		expect(harness.eventsOfType("compaction_start")).toHaveLength(0);
@@ -243,7 +239,7 @@ describe("AgentSession virtual models", () => {
 		});
 		let compactedBeforeSmall = false;
 		harness.setResponses([
-			fauxAssistantMessage("y".repeat(8000)),
+			fauxAssistantMessage("y".repeat(32_000)),
 			() => {
 				compactedBeforeSmall = harness.eventsOfType("compaction_end").length === 1;
 				return fauxAssistantMessage("small answer");
@@ -286,7 +282,7 @@ describe("AgentSession virtual models", () => {
 		]);
 
 		// The full projection fits the large model of the first turn, but overflows the small model of the second.
-		await harness.session.prompt("x".repeat(8000));
+		await harness.session.prompt("x".repeat(32_000));
 
 		expect(harness.eventsOfType("compaction_start").map((event) => event.reason)).toEqual(["overflow"]);
 		expect(compactedBeforeSmall).toBe(true);
@@ -303,8 +299,8 @@ describe("AgentSession virtual models", () => {
 
 		await harness.session.prompt("hello");
 
-		// One per request and one between turns. Disabled compaction does not add a projection pass.
-		expect(projections).toHaveBeenCalledTimes(3);
+		// One per request, one between turns, and one post-run threshold check. No compaction is attempted.
+		expect(projections).toHaveBeenCalledTimes(4);
 	});
 
 	it("stores router state on the branch and passes it to later requests", async () => {

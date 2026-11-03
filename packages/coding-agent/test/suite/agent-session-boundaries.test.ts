@@ -940,8 +940,9 @@ describe("durable length recovery", () => {
 		harness.session.refreshContext();
 		harness.setResponses([fauxAssistantMessage("new answer")]);
 
-		await harness.session.prompt("next prompt");
+		await expect(harness.session.prompt("next prompt")).rejects.toThrow("Compaction cancelled");
 
+		expect(harness.faux.state.callCount).toBe(0);
 		const edits = harness.sessionManager.getEntries().filter((entry) => entry.type === "context_edit");
 		expect(edits.filter((entry) => entry.targetId === partialId).at(-1)?.replacement).toBeNull();
 		expect(

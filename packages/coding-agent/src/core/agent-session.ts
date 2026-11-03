@@ -426,7 +426,7 @@ export class AgentSession {
 	// Compaction state
 	private _compactionAbortController: AbortController | undefined = undefined;
 	private _autoCompactionAbortController: AbortController | undefined = undefined;
-	/** A pre-request barrier failure ends the current run instead of becoming a retryable assistant error. */
+	/** Run-local: a pre-request barrier failure ends this run instead of becoming a retryable assistant error. */
 	private _nextTurnCompactionFailed = false;
 	private _overflowRecoveryAttempted = false;
 
@@ -791,11 +791,36 @@ export class AgentSession {
 		return this._nestedToolCalls.execute(parentToolCallId, name, args, options);
 	}
 
+	/** Estimate provider-visible context, substituting the exact run-scoped forced prompt when present. */
+	private _estimateProviderProjectionTokens(
+		projection: SessionProjection,
+		branchEntries = this.sessionManager.getBranch(),
+	): number {
+		const forced = this._runSystemPromptOptions?.forceSystemPrompt;
+		if (forced === undefined) return estimateProjectedContextTokens(projection, branchEntries).tokens;
+
+		const current = getCurrentSystemMessage(projection.messages);
+		const toolsAdded = current?.toolsAdded?.filter((tool) => !this._hiddenDeclarations.has(tool.name));
+		const forcedHead: SystemMessage = {
+			role: "system",
+			content: forced,
+			...(toolsAdded && toolsAdded.length > 0 ? { toolsAdded } : {}),
+			timestamp: current?.timestamp ?? Date.now(),
+		};
+		return (
+			estimateTokens(forcedHead) +
+			projection.messages.reduce(
+				(tokens, message) => tokens + (message.role === "system" ? 0 : estimateTokens(message)),
+				0,
+			)
+		);
+	}
+
 	/** Whether `projection`, the current session projection, exceeds the compaction threshold of `model`. */
 	private _exceedsCompactionThreshold(model: Model<any>, projection: SessionProjection): boolean {
 		if (model.contextWindow <= 0) return false;
 		return shouldCompact(
-			estimateProjectedContextTokens(projection, this.sessionManager.getBranch()).tokens,
+			this._estimateProviderProjectionTokens(projection),
 			model.contextWindow,
 			this.settingsManager.getCompactionSettings(model),
 		);
@@ -814,7 +839,7 @@ export class AgentSession {
 
 		try {
 			const settings = this.settingsManager.getCompactionSettings(model);
-			const contextTokens = estimateProjectedContextTokens(projection, this.sessionManager.getBranch()).tokens;
+			const contextTokens = this._estimateProviderProjectionTokens(projection);
 			const reason = contextTokens > model.contextWindow ? "overflow" : "threshold";
 			const compacted = await this._runAutoCompaction(reason, false, {
 				failClosed: true,
@@ -825,10 +850,7 @@ export class AgentSession {
 			if (!compacted) throw new Error("Compaction did not produce a safe provider context.");
 
 			const compactedProjection = this.sessionManager.buildSessionProjection();
-			const compactedTokens = estimateProjectedContextTokens(
-				compactedProjection,
-				this.sessionManager.getBranch(),
-			).tokens;
+			const compactedTokens = this._estimateProviderProjectionTokens(compactedProjection);
 			if (shouldCompact(compactedTokens, model.contextWindow, settings)) {
 				throw new Error(
 					`Context still exceeds the provider budget after compaction (${compactedTokens} > ${model.contextWindow - settings.reserveTokens} tokens).`,
@@ -1282,7 +1304,7 @@ export class AgentSession {
 	};
 
 	private _willRetryAfterAgentEnd(event: Extract<AgentEvent, { type: "agent_end" }>): boolean {
-		if (this._agentRunAbortRequested) return false;
+		if (this._agentRunAbortRequested || this._nextTurnCompactionFailed) return false;
 		const settings = this.settingsManager.getRetrySettings();
 		if (!settings.enabled || this._retryAttempt >= settings.maxRetries) {
 			return false;
@@ -1962,10 +1984,12 @@ export class AgentSession {
 	private async _startRun(trigger: BeforeAgentStartTrigger, onStarted?: () => void): Promise<void> {
 		this._isAgentRunActive = true;
 		this._agentRunAbortRequested = false;
+		this._nextTurnCompactionFailed = false;
 		let messages: AgentMessage[];
 		try {
 			messages = await this._prepareRun(trigger);
 		} catch (error) {
+			this._nextTurnCompactionFailed = false;
 			this._isAgentRunActive = false;
 			this._flushPendingBashMessages();
 			this._flushPendingCustomMessages();
@@ -1985,17 +2009,13 @@ export class AgentSession {
 		// are dropped, so a tool that never registers does not stay pending.
 		this._pendingToolNames.clear();
 		try {
-			// A failed pre-prompt compaction ends this explicit run as well. Do not let the
-			// request barrier immediately retry the same cancelled or failed compaction.
-			if (this._nextTurnCompactionFailed) {
-				this._nextTurnCompactionFailed = false;
-				return;
-			}
 			await this.agent.prompt(messages);
 			while (!this._agentRunAbortRequested) {
 				const continueRun = await this._handlePostAgentRun();
 				if (this._nextTurnCompactionFailed) {
-					this._nextTurnCompactionFailed = false;
+					// Boundary handlers still observe and record the failed run, but their continuation
+					// requests and queued work are deferred until a later explicit run.
+					await this._runBeforeSettleBoundary();
 					break;
 				}
 				if (continueRun) {
@@ -2013,6 +2033,8 @@ export class AgentSession {
 			this._runSystemPromptOptions = undefined;
 			this._flushPendingBashMessages();
 			this._flushPendingCustomMessages();
+			// Clear before settlement can wake abort waiters and start a later explicit run.
+			this._nextTurnCompactionFailed = false;
 			await this._emitAgentSettled();
 		}
 	}
@@ -2028,8 +2050,7 @@ export class AgentSession {
 		// The starting message is sent below, so do not call agent.continue() here.
 		const lastAssistant = this._findLastAssistantMessage();
 		if (lastAssistant) {
-			await this._checkCompaction(lastAssistant, false);
-			if (this._nextTurnCompactionFailed) return [];
+			await this._checkCompaction(lastAssistant, false, true);
 		}
 
 		const selectedToolsBefore = this._baseSystemPromptOptions.selectedTools;
@@ -3110,7 +3131,11 @@ export class AgentSession {
 	 * @param skipAbortedCheck If false, include aborted messages (for pre-prompt check). Default: true
 	 * @returns Whether the post-run loop should call `agent.continue()` for overflow recovery or queued messages
 	 */
-	private async _checkCompaction(assistantMessage: AssistantMessage, skipAbortedCheck = true): Promise<boolean> {
+	private async _checkCompaction(
+		assistantMessage: AssistantMessage,
+		skipAbortedCheck = true,
+		failClosed = false,
+	): Promise<boolean> {
 		// Skip overflow check if the message came from a different model.
 		// This handles the case where user switched from a smaller-context model (e.g. opus)
 		// to a larger-context model (e.g. codex) - the overflow error from the old model
@@ -3176,7 +3201,7 @@ export class AgentSession {
 			// Case 2: the response completed successfully. Compact, but do not retry because
 			// agent.continue() cannot continue from a completed assistant response.
 			if (!willRetry) {
-				return await this._runAutoCompaction("overflow", false, { model: compactionModel });
+				return await this._runAutoCompaction("overflow", false, { model: compactionModel, failClosed });
 			}
 
 			if (this._overflowRecoveryAttempted) {
@@ -3198,13 +3223,14 @@ export class AgentSession {
 					willRetry: false,
 					fromExtension: false,
 				});
+				if (failClosed) throw new Error(errorMessage);
 				return false;
 			}
 
 			// Persistently omit the selected final attempt before post-run recovery compaction.
 			this._overflowRecoveryAttempted = true;
 			this._omitRecoveryAttempt(assistantMessage);
-			const retry = await this._runAutoCompaction("overflow", willRetry, { model: compactionModel });
+			const retry = await this._runAutoCompaction("overflow", willRetry, { model: compactionModel, failClosed });
 			if (retry) this._failedResponse = assistantMessage;
 			return retry;
 		}
@@ -3242,7 +3268,7 @@ export class AgentSession {
 			contextTokens = directContextTokens;
 		}
 		if (shouldCompact(contextTokens, contextWindow, settings)) {
-			return await this._runAutoCompaction("threshold", false, { model: compactionModel });
+			return await this._runAutoCompaction("threshold", false, { model: compactionModel, failClosed });
 		}
 		return false;
 	}
@@ -3272,7 +3298,7 @@ export class AgentSession {
 		};
 		const prospectiveEntries = [...pathEntries, prospectiveEntry];
 		const prospectiveProjection = buildSessionProjection(prospectiveEntries, prospectiveEntry.id);
-		return estimateProjectedContextTokens(prospectiveProjection, prospectiveEntries).tokens;
+		return this._estimateProviderProjectionTokens(prospectiveProjection, prospectiveEntries);
 	}
 
 	/**

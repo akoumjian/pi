@@ -612,6 +612,49 @@ describe("AgentSession prompt characterization", () => {
 			expect(customEvent.messageType === "custom" && customEvent.message.customType).toBe("task-done");
 		});
 
+		it("preserves a returned system-prompt override through a triggered custom-message tool loop", async () => {
+			const messageTypes: string[] = [];
+			const probeTool: AgentTool = {
+				name: "probe",
+				label: "Probe",
+				description: "Return a deterministic probe result",
+				parameters: Type.Object({}),
+				execute: async () => ({ content: [{ type: "text", text: "probe complete" }], details: {} }),
+			};
+			const harness = await createHarness({
+				tools: [probeTool],
+				extensionFactories: [
+					(pi) => {
+						pi.on("before_agent_start", async (event) => {
+							messageTypes.push(event.messageType);
+							return { systemPrompt: `${event.systemPrompt}\n\nkeep extension override` };
+						});
+					},
+				],
+			});
+			harnesses.push(harness);
+			const prompts: string[] = [];
+			const record = (response: ReturnType<typeof fauxAssistantMessage>) => (context: TranscriptContext) => {
+				prompts.push(getCurrentSystemPrompt(context.messages));
+				return response;
+			};
+			harness.setResponses([
+				record(fauxAssistantMessage("initial done")),
+				record(fauxAssistantMessage(fauxToolCall("probe", {}), { stopReason: "toolUse" })),
+				record(fauxAssistantMessage("custom done")),
+			]);
+
+			await harness.session.prompt("start");
+			await harness.session.sendCustomMessage(
+				{ customType: "async-completion", content: "job done", display: true },
+				{ triggerTurn: true },
+			);
+
+			expect(prompts.map((prompt) => prompt.includes("keep extension override"))).toEqual([true, true, true]);
+			expect(prompts[2]).toBe(prompts[1]);
+			expect(messageTypes).toEqual(["user", "custom"]);
+		});
+
 		it("queues a custom message sent while before_agent_start runs into the starting run", async () => {
 			let releaseHandler: () => void = () => {};
 			const handlerStarted = Promise.withResolvers<void>();
