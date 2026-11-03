@@ -48,7 +48,9 @@ describe("automatic compaction cancellation regressions", () => {
 		const harness = await createHarness({
 			models: [{ id: "faux-1", contextWindow: 200, maxTokens: 50 }],
 			settings: {
-				compaction: { enabled: true, reserveTokens: 50, keepRecentTokens: 1 },
+				// The pre-request fail-closed barrier would compact this intentionally oversized seed.
+				// Enable compaction only after the response so this remains a post-run abort regression.
+				compaction: { enabled: false, reserveTokens: 50, keepRecentTokens: 1 },
 				retry: { enabled: false },
 			},
 			extensionFactories: [
@@ -64,6 +66,7 @@ describe("automatic compaction cancellation regressions", () => {
 		]);
 		harness.session.subscribe((event) => {
 			if (event.type === "message_end" && event.message.role === "assistant") {
+				harness.session.setAutoCompactionEnabled(true);
 				harness.session.abortCompaction();
 				void harness.session.abort();
 			}

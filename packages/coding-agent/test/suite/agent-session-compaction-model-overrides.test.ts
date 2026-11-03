@@ -75,7 +75,7 @@ describe("AgentSession compaction model overrides", () => {
 								fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" }),
 								fauxAssistantMessage("recovered"),
 							]
-						: [fauxAssistantMessage(path === "post-run" ? "z".repeat(8000) : "done")],
+						: [fauxAssistantMessage(path === "post-run" ? "z".repeat(6000) : "done")],
 				);
 				await harness.session.prompt("continue");
 			}

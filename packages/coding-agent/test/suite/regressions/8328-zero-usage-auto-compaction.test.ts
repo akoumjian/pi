@@ -60,7 +60,11 @@ describe("issue #8328 zero-usage auto-compaction", () => {
 		await sessionInternals._checkCompaction(assistant);
 
 		expect(runAutoCompactionSpy).toHaveBeenCalledOnce();
-		expect(runAutoCompactionSpy).toHaveBeenCalledWith("threshold", false);
+		expect(runAutoCompactionSpy).toHaveBeenCalledWith(
+			"threshold",
+			false,
+			expect.objectContaining({ model: harness.getModel() }),
+		);
 	});
 
 	it("does not compact when the zero-usage message estimate is below the threshold", async () => {

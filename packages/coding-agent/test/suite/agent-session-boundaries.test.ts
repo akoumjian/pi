@@ -127,11 +127,12 @@ describe("AgentSession actionable boundaries", () => {
 
 	it("keeps a boundary replacement verbatim through threshold compaction", async () => {
 		let handled = false;
+		let olderInputId: string | undefined;
 		const requests: string[] = [];
 		const instruction = "EXACT-REPLACEMENT-INSTRUCTION ".repeat(100);
 		const harness = await createHarness({
-			models: [{ id: "faux-1", contextWindow: 2_000, maxTokens: 100 }],
-			settings: { compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 0 } },
+			models: [{ id: "faux-1", contextWindow: 3_000, maxTokens: 100 }],
+			settings: { compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 400 } },
 			extensionFactories: [
 				(pi) => {
 					pi.on("turn_end", (event, ctx) => {
@@ -141,8 +142,14 @@ describe("AgentSession actionable boundaries", () => {
 							.reverse()
 							.find((entry) => entry.type === "message" && entry.message.role === "user");
 						if (!user) throw new Error("missing user entry");
+						if (!olderInputId) throw new Error("missing older input entry");
 						return {
 							entries: [
+								{
+									type: "context_edit",
+									targetId: olderInputId,
+									replacement: { content: "discardable old context ".repeat(500) },
+								},
 								{ type: "context_edit", targetId: user.id, replacement: { content: instruction } },
 								{ type: "context_edit", targetId: event.messageEntryId, replacement: null },
 								{ type: "custom", customType: "bookkeeping", data: { source: "test" } },
@@ -161,7 +168,11 @@ describe("AgentSession actionable boundaries", () => {
 			],
 		});
 		harnesses.push(harness);
-		harness.sessionManager.appendMessage({ role: "user", content: "older input", timestamp: Date.now() - 2 });
+		olderInputId = harness.sessionManager.appendMessage({
+			role: "user",
+			content: "older input",
+			timestamp: Date.now() - 2,
+		});
 		harness.sessionManager.appendMessage(fauxAssistantMessage("older answer", { timestamp: Date.now() - 1 }));
 		harness.session.refreshContext();
 		harness.setResponses([
@@ -181,18 +192,25 @@ describe("AgentSession actionable boundaries", () => {
 
 	it("keeps boundary input verbatim through threshold compaction when metadata follows it", async () => {
 		let handled = false;
+		let olderInputId: string | undefined;
 		const requests: string[] = [];
 		const instruction = "EXACT-UNSENT-INSTRUCTION ".repeat(100);
 		const harness = await createHarness({
-			models: [{ id: "faux-1", contextWindow: 2_000, maxTokens: 100 }],
-			settings: { compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 0 } },
+			models: [{ id: "faux-1", contextWindow: 6_000, maxTokens: 100 }],
+			settings: { compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 400 } },
 			extensionFactories: [
 				(pi) => {
 					pi.on("turn_end", () => {
 						if (handled) return;
 						handled = true;
+						if (!olderInputId) throw new Error("missing older input entry");
 						return {
 							entries: [
+								{
+									type: "context_edit",
+									targetId: olderInputId,
+									replacement: { content: "discardable old context ".repeat(1000) },
+								},
 								{
 									type: "custom_message",
 									customType: "next-work",
@@ -215,6 +233,13 @@ describe("AgentSession actionable boundaries", () => {
 			],
 		});
 		harnesses.push(harness);
+		olderInputId = harness.sessionManager.appendMessage({
+			role: "user",
+			content: "older input",
+			timestamp: Date.now() - 2,
+		});
+		harness.sessionManager.appendMessage(fauxAssistantMessage("older answer", { timestamp: Date.now() - 1 }));
+		harness.session.refreshContext();
 		harness.setResponses([
 			fauxAssistantMessage("first"),
 			(context) => {
@@ -786,8 +811,8 @@ describe("durable length recovery", () => {
 			execute: async () => ({ content: [{ type: "text", text: "done" }], details: {} }),
 		};
 		const harness = await createHarness({
-			models: [{ id: "faux-1", contextWindow: 1000, maxTokens: 100 }],
-			settings: { compaction: { keepRecentTokens: 1, reserveTokens: 0 } },
+			models: [{ id: "faux-1", contextWindow: 6000, maxTokens: 100 }],
+			settings: { compaction: { keepRecentTokens: 1, reserveTokens: 400 } },
 			tools: [tool],
 			extensionFactories: [
 				(pi) => {
@@ -829,8 +854,8 @@ describe("durable length recovery", () => {
 	it("gives a distinct queued follow-up its own length-recovery budget", async () => {
 		let queued = false;
 		const harness = await createHarness({
-			models: [{ id: "faux-1", contextWindow: 1000, maxTokens: 100 }],
-			settings: { compaction: { keepRecentTokens: 1, reserveTokens: 0 } },
+			models: [{ id: "faux-1", contextWindow: 6000, maxTokens: 100 }],
+			settings: { compaction: { keepRecentTokens: 1, reserveTokens: 400 } },
 			extensionFactories: [
 				(pi) => {
 					pi.on("session_before_compact", (event) => ({
@@ -930,8 +955,8 @@ describe("durable length recovery", () => {
 		let replaced = false;
 		let overflowId: string | undefined;
 		const harness = await createHarness({
-			models: [{ id: "faux-1", contextWindow: 1_000, maxTokens: 100 }],
-			settings: { compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 0 } },
+			models: [{ id: "faux-1", contextWindow: 6_000, maxTokens: 100 }],
+			settings: { compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 400 } },
 			extensionFactories: [
 				(pi) => {
 					pi.on("turn_end", (event) => {
@@ -1032,9 +1057,9 @@ describe("durable length recovery", () => {
 
 	it("keeps omissions and does not retry when recovery compaction fails", async () => {
 		const harness = await createHarness({
-			models: [{ id: "faux-1", contextWindow: 1000, maxTokens: 100 }],
+			models: [{ id: "faux-1", contextWindow: 6000, maxTokens: 100 }],
 			settings: {
-				compaction: { keepRecentTokens: 1, reserveTokens: 0 },
+				compaction: { keepRecentTokens: 1, reserveTokens: 400 },
 				retry: { enabled: false, maxRetries: 0, baseDelayMs: 1 },
 			},
 		});
