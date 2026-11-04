@@ -35,6 +35,7 @@ import type {
 	ToolDefinition,
 	ToolRendererResolver,
 } from "./types.ts";
+import { EXTENSION_HOST_REQUEST_UNAVAILABLE_ERROR } from "./types.ts";
 
 const require = createRequire(import.meta.url);
 
@@ -171,6 +172,7 @@ export function createExtensionRuntime(): ExtensionRuntime {
 	};
 
 	const runtime: ExtensionRuntime = {
+		requestHost: () => Promise.reject(new Error(EXTENSION_HOST_REQUEST_UNAVAILABLE_ERROR)),
 		sendMessage: notInitialized,
 		sendUserMessage: notInitialized,
 		appendEntry: notInitialized,
@@ -382,6 +384,11 @@ function createExtensionAPI(
 		},
 
 		// Action methods - delegate to shared runtime
+		requestHost(service, payload, options) {
+			assertActive();
+			return runtime.requestHost(service, payload, options);
+		},
+
 		sendMessage(message, options): void {
 			assertActive();
 			runtime.sendMessage(message, options);

@@ -85,9 +85,11 @@ import {
 	type AgentActivityOutcome,
 	type BoundaryContextPreview,
 	type ContextUsage,
+	EXTENSION_HOST_REQUEST_UNAVAILABLE_ERROR,
 	type ExecuteToolOptions,
 	type ExtensionCommandContextActions,
 	type ExtensionErrorListener,
+	type ExtensionHostRequestHandler,
 	type ExtensionMode,
 	ExtensionRunner,
 	type ExtensionUIContext,
@@ -316,6 +318,7 @@ export interface ExtensionBindings {
 	uiContext?: ExtensionUIContext;
 	mode?: ExtensionMode;
 	commandContextActions?: ExtensionCommandContextActions;
+	hostRequestHandler?: ExtensionHostRequestHandler;
 	abortHandler?: () => void;
 	shutdownHandler?: ShutdownHandler;
 	onError?: ExtensionErrorListener;
@@ -473,6 +476,7 @@ export class AgentSession {
 	private _extensionUIContext?: ExtensionUIContext;
 	private _extensionMode: ExtensionMode = "print";
 	private _extensionCommandContextActions?: ExtensionCommandContextActions;
+	private _extensionHostRequestHandler?: ExtensionHostRequestHandler;
 	private _extensionAbortHandler?: () => void;
 	private _extensionShutdownHandler?: ShutdownHandler;
 	private _extensionErrorListener?: ExtensionErrorListener;
@@ -2112,8 +2116,16 @@ export class AgentSession {
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<void> {
 		if (this._isEmittingAgentSettled) {
-			this._deferredSettledActions.push(async () => await this.prompt(text, options));
-			return;
+			return new Promise<void>((resolve, reject) => {
+				this._deferredSettledActions.push(async () => {
+					try {
+						await this.prompt(text, options);
+						resolve();
+					} catch (error) {
+						reject(error);
+					}
+				});
+			});
 		}
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		const preflightResult = options?.preflightResult;
@@ -3346,6 +3358,9 @@ export class AgentSession {
 		if (bindings.commandContextActions !== undefined) {
 			this._extensionCommandContextActions = bindings.commandContextActions;
 		}
+		if (bindings.hostRequestHandler !== undefined) {
+			this._extensionHostRequestHandler = bindings.hostRequestHandler;
+		}
 		if (bindings.abortHandler !== undefined) {
 			this._extensionAbortHandler = bindings.abortHandler;
 		}
@@ -3466,6 +3481,13 @@ export class AgentSession {
 
 		runner.bindCore(
 			{
+				requestHost: (service, payload, options) => {
+					const handler = this._extensionHostRequestHandler;
+					if (!handler) {
+						return Promise.reject(new Error(EXTENSION_HOST_REQUEST_UNAVAILABLE_ERROR));
+					}
+					return handler(service, payload, options);
+				},
 				sendMessage: (message, options) => {
 					this.sendCustomMessage(message, options).catch((err) => {
 						runner.emitError({

@@ -21,16 +21,18 @@ RPC mode rejects `@file` prompt arguments. Send prompts through the [`prompt`](r
 
 ## Protocol records
 
-The protocol has four record families:
+The protocol has six record families:
 
 | Direction | Record | Purpose |
 |---|---|---|
 | stdin | Command | Ask Pi to prompt, inspect state, change configuration, or manage the session |
 | stdout | `response` | Report whether one command succeeded and return any command data |
 | stdout | Session event | Stream run, message, tool, queue, compaction, and retry activity |
+| stdout | `rpc_ready` | Announce that startup completed and ordinary commands are accepted |
 | Both | Extension UI record | Forward supported extension interactions between Pi and the client |
+| Both | Extension host record | Carry bounded application requests from extensions to the embedding host |
 
-See [RPC Commands](rpc-commands.md), [JSON Event Stream](json.md), and [RPC Extension UI](rpc-extension-ui.md) for the canonical record definitions.
+See [RPC Commands](rpc-commands.md), [JSON Event Stream](json.md), [RPC Extension UI](rpc-extension-ui.md), and [Extension Host Request Protocol](#extension-host-request-protocol) for the canonical record definitions.
 
 ### Correlate commands and responses
 
@@ -45,7 +47,7 @@ Use unique IDs whenever more than one command can be outstanding. Command handli
 
 Session events generally have no command ID because they describe session activity. `bash_execution_update` is the exception: when the originating [`bash`](rpc-commands.md#bash) command has an ID, its output events repeat that ID.
 
-An `extension_ui_response` uses the ID supplied by its `extension_ui_request`. It does not produce a normal command response.
+An `extension_ui_response` uses the ID supplied by its `extension_ui_request`. It does not produce a normal command response. An `extension_host_response` likewise uses the UUID supplied by its `extension_host_request` and resolves or rejects that extension request.
 
 ## Framing
 
@@ -55,7 +57,79 @@ Do not use a generic line reader that treats Unicode line or paragraph separator
 
 Read stdout continuously. Pi honors stdout backpressure, but a client that stops reading can stall the process. Honor stdin backpressure when writing commands. Stdout is reserved for protocol records; diagnostics and application logging go to stderr.
 
-## Run lifecycle
+## RPC lifecycle and readiness
+
+RPC mode has four lifecycle states: `STARTING → READY → CLOSING → CLOSED`.
+
+During `STARTING`, Pi processes only correlated `extension_host_response` and `extension_ui_response` records needed by asynchronous extension `session_start` handlers. Every ordinary command received before readiness gets exactly one correlated failure with `RPC session is not ready`; it is never buffered or executed later. After extension binding and all `session_start` handlers complete, Pi emits exactly one strict readiness record:
+
+```json
+{"type":"rpc_ready"}
+```
+
+`RpcClient.start()` waits for that exact record rather than sleeping for a fixed interval. Extension host requests continue to dispatch while it waits. Startup rejects if the process exits, stdout ends, the transport fails, or `stop()` begins before readiness.
+
+In `READY`, ordinary commands dispatch concurrently. This keeps state queries, abort commands, and reentrant host callbacks responsive while another command is long-running.
+
+EOF, explicit stop, signal, or RPC stdout/stderr channel loss transitions immediately to `CLOSING`, revokes host and UI requests, detaches input, discards unread work, and joins one idempotent runtime-disposal path. No ordinary command is admitted after closing begins, including commands received during startup. In-flight commands may be interrupted; callers that need completion must keep stdin open and wait for their correlated response. A broken RPC output channel suppresses further stdout/stderr writes and exits nonzero when it initiated closing. `session_shutdown` gets one cleanup opportunity, tracked detached children are terminated before exit, and a signal received during cleanup supplies the final signal exit status without starting a second cleanup.
+
+Extension `ctx.shutdown()` remains graceful rather than cancellation-first. During startup, Pi completes extension binding, emits no readiness record, and then shuts down. After readiness, Pi waits until every active RPC command has completed its response and the agent is idle, then joins the same cleanup path.
+
+## Extension host request protocol
+
+RPC-mode extensions can make bounded, service-neutral requests to the embedding host with `pi.requestHost()`. This is separate from extension UI: it carries application data, has correlated success/failure responses, and is unavailable outside RPC mode.
+
+Extension to host (stdout):
+
+```json
+{"type":"extension_host_request","id":"550e8400-e29b-41d4-a716-446655440000","service":"example.lookup","payload":{"key":"value"}}
+```
+
+Host to extension (stdin), success:
+
+```json
+{"type":"extension_host_response","id":"550e8400-e29b-41d4-a716-446655440000","success":true,"data":{"found":true}}
+```
+
+Host to extension (stdin), failure:
+
+```json
+{"type":"extension_host_response","id":"550e8400-e29b-41d4-a716-446655440000","success":false,"error":"lookup failed"}
+```
+
+The request contract is intentionally narrow:
+
+- Service names must match `^[a-z][a-z0-9._-]{0,127}$`.
+- Correlation IDs are UUIDs and cannot exceed 128 bytes. Request and response envelopes are strict: required fields must be present, field types and literals must match exactly, and additional properties are rejected without coercion.
+- `payload` and successful response `data` must be bounded JSON-compatible values. Validation is iterative and limited to 64 levels and 65,536 visited values; cycles, sparse arrays, accessors, symbol keys, exotic prototypes, proxies, non-finite numbers, and unsupported JavaScript values are rejected.
+- Each serialized request or response line is limited to 256 KiB.
+- An RPC process can have at most 16 pending extension host requests.
+- Extension requests default to a 30-second timeout. A caller can select a positive integer timeout up to 120 seconds and can provide an `AbortSignal`.
+- Failure text is limited to 2 KiB.
+- Unknown and late responses do not affect another request. A duplicate active request ID is a protocol error: the original handler is aborted and retired, exactly one failure is emitted for that ID, and its later completion is suppressed.
+- A malformed matched response rejects only its corresponding extension promise. A deeply nested response cannot terminate the RPC input loop.
+- Pending requests are rejected when the RPC transport closes. Child stdout EOF is a terminal transport boundary even if the child has not emitted `exit` yet.
+- Shared acyclic object references are accepted and serialize as ordinary duplicated JSON values; actual cycles are rejected.
+
+`RpcClient` dispatches requests by exact service name:
+
+```typescript
+const client = new RpcClient({
+  hostRequestHandlers: {
+    "example.lookup": async (payload, { signal }) => {
+      signal.throwIfAborted();
+      const { key } = payload as { key: string };
+      return { found: key === "value" };
+    },
+  },
+});
+```
+
+Handler results must be JSON-compatible. Missing handlers, thrown errors, invalid results, oversized results, malformed requests, duplicate IDs, and request-limit failures become fixed, bounded categories. Raw handler exceptions, provider bodies, and other thrown text are never returned to the guest. Handler signals are aborted when the child process exits, stdout reaches EOF, or the client stops.
+
+`RpcClient.stop()` first rejects a pending readiness wait, revokes active handler authority, and writes bounded host-request cancellation failures while child stdin is still writable. It then closes stdin so Pi immediately enters `CLOSING`, runs the single `session_shutdown`/runtime-disposal path, and interrupts in-flight commands. If the child does not exit within five seconds, the client sends `SIGTERM`; after one more second it sends `SIGKILL`. TERM/KILL are client-side containment fallbacks only; the stop promise still waits for the actual child `exit` event after `SIGKILL`, and a child `error` event alone does not prove exit.
+
+## Prompt lifecycle
 
 A successful `prompt` response means the prompt was accepted, queued, or handled. It does not mean model work completed:
 
@@ -90,9 +164,9 @@ Clients must also handle child-process startup failures, unexpected exits, stder
 
 ## Shutdown
 
-Close the child's stdin to request an orderly shutdown. Pi disposes the active runtime before exiting. Clients should still handle process signals and unexpected exits.
+Close the child's stdin to request an orderly shutdown. Pi immediately enters `CLOSING`, revokes outstanding host and UI requests, disposes the active runtime once, and exits. In-flight commands may be interrupted. Clients should still handle process signals and unexpected exits.
 
-An extension can also request shutdown through its extension context. Pi completes shutdown after the current command or after the active run emits `agent_settled`.
+An extension can also request graceful shutdown through its extension context. Pi waits for active command responses and, when a run is active, for `agent_settled` before disposing the runtime.
 
 ## Minimal client
 
@@ -110,6 +184,13 @@ process = subprocess.Popen(
 
 assert process.stdin is not None
 assert process.stdout is not None
+
+while line := process.stdout.readline():
+    record = json.loads(line)
+    if record == {"type": "rpc_ready"}:
+        break
+else:
+    raise RuntimeError("Pi exited before RPC readiness")
 
 command = {"id": "prompt-1", "type": "prompt", "message": "Hello"}
 process.stdin.write(json.dumps(command).encode("utf-8") + b"\n")
@@ -136,6 +217,7 @@ For maintained TypeScript clients, use the checked [RPC client example](../examp
 - [RPC Commands](rpc-commands.md): every stdin command and response
 - [JSON Event Stream](json.md): shared stdout session events and streaming reconstruction
 - [RPC Extension UI](rpc-extension-ui.md): dialogs, notifications, responses, and limitations
+- [Extension Host Request Protocol](#extension-host-request-protocol): bounded extension-to-host application requests
 - [Message Types](message-types.md): messages and content blocks used by responses and events
 - [Session File Format](session-format.md): entries returned by session commands
 - [`rpc-types.ts`](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/src/modes/rpc/rpc-types.ts): exported TypeScript protocol definitions
