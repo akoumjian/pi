@@ -34,7 +34,20 @@ contextTokens > contextWindow - reserveTokens
 
 By default, `reserveTokens` is 16384 tokens (configurable in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settings.json`). It only decides when compaction starts. Summary requests use the model's output limit, reduced when needed so input and output fit the context window.
 
-During a multi-turn agent run, Pi checks the canonical projected context after tools finish and their results are appended, before starting the next assistant response. If the threshold is crossed, Pi compacts during `prepareNextTurn`, then performs the existing catch-up steering poll before `turn_start`. It skips this between-turn check when the completed tool batch terminates the run and no queued message requires another response. Pi also checks before a new user prompt and performs final-attempt overflow recovery after the low-level run ends.
+Configured `reserveTokens` and `keepRecentTokens` values are ceilings. For a physical model with a positive known context window, Pi uses:
+
+```text
+effectiveReserve = min(resolvedReserve, floor(contextWindow / 4))
+effectiveKeepRecent = min(resolvedKeepRecent, floor((contextWindow - effectiveReserve) / 2))
+```
+
+Lower ordinary or per-model override values remain unchanged. Unknown or nonpositive context windows keep the resolved settings unchanged. This makes the defaults usable for small-window models while reserving at least half of the post-reserve budget for the system prompt, tools, summaries, and other context.
+
+During a multi-turn agent run, Pi checks the canonical projected context after tools finish and their results are appended, before starting the next assistant response. If the threshold is crossed, Pi compacts during `prepareNextTurn`, then performs the existing catch-up steering poll before `turn_start`. It skips this between-turn check when the completed tool batch terminates the run and no queued message requires another response. Pi also checks before a new user or triggered custom-message run and performs final-attempt overflow recovery after the low-level run ends.
+
+Immediately before every provider request, Pi applies a fail-closed barrier against the physical routed model. The barrier sizes the canonical session projection, including the exact run-scoped `forceSystemPrompt` and declared tools that the provider will receive. A generated or extension-provided compaction is projected and checked before its entry is appended. Empty summaries, invalid retained boundaries, cancellation, summarizer failure, missing compactable history, and results that remain over the effective budget all block provider dispatch.
+
+A failed pre-prompt check rejects `prompt()` or a triggered custom message before the run is reported as started, so input is never silently dropped. A failure during an active run suppresses retries and queued or hook-produced continuation. `agent_before_settle` still runs once for observation and bookkeeping, but continuation waits for a later explicit run. A later explicit prompt starts with fresh run-local failure state and may retry compaction safely.
 
 A provider context-overflow error or an early final `stopReason: "length"` can select one compact-and-retry recovery attempt. Length responses with tool calls retain their synthetic failed tool results and follow the ordinary tool/queue scheduler rather than forcing the run to end.
 
@@ -95,7 +108,7 @@ persist final assistant response
 → start the retry as a fresh run
 ```
 
-If recovery compaction fails or is cancelled, Pi keeps the omission edits, appends no compaction, and schedules no internal retry. Existing queued work remains governed by ordinary steering and follow-up rules. `agent_before_settle` sees the repaired projection after recovery processing. Raw transcript history, exports, billing totals, and history-search extensions can still inspect the omitted attempt.
+If recovery compaction fails or is cancelled, Pi keeps the omission edits, appends no compaction, and schedules no internal retry. Existing queued work remains queued until a later explicit run. `agent_before_settle` runs once and sees the repaired projection after recovery processing, but its continuation result is ignored for the failed run. Raw transcript history, exports, billing totals, and history-search extensions can still inspect the omitted attempt.
 
 ### Split user-message spans
 
@@ -454,9 +467,9 @@ Use `compaction.modelOverrides` to tune token budgets for different models:
 }
 ```
 
-For a model with a 1M context window, this override triggers compaction above 600K tokens and keeps the ordinary 20000 recent tokens. Other models retain the ordinary 16384-token reserve.
+For a model with a 1M context window, the reserve safety ceiling caps this override at 250000, so compaction triggers above 750K tokens and keeps the ordinary 20000 recent tokens. Other models retain the ordinary 16384-token reserve.
 
-Keys are exact, case-sensitive `provider/modelId` values, including any slashes within the model ID. Each `reserveTokens` and `keepRecentTokens` value falls back independently from the model override to the ordinary setting to the built-in default. Values must be non-negative safe integers. Invalid values in the matching model override produce an error when read; only omitted fields fall back to the ordinary setting. Model override entries must be objects. Invalid ordinary token settings produce an error when read, even if the active model has a valid override. Only omitted ordinary values use built-in defaults. `enabled` remains global, not model-specific.
+Keys are exact, case-sensitive `provider/modelId` values, including any slashes within the model ID. Each `reserveTokens` and `keepRecentTokens` value falls back independently from the model override to the ordinary setting to the built-in default. Values must be non-negative safe integers. Invalid values in the matching model override produce an error when read; only omitted fields fall back to the ordinary setting. Model override entries must be objects. Invalid ordinary token settings produce an error when read, even if the active model has a valid override. Only omitted ordinary values use built-in defaults. `enabled` remains global, not model-specific. The window-relative safety ceilings above apply after this resolution to explicit ordinary and model-override values; lower configured values are honored.
 
 These resolved values are used for manual compaction, all automatic threshold checks, overflow recovery, and extension-visible `preparation.settings`. Model switches affect subsequent checks and compactions without changing ordinary settings. Compaction already in progress uses the model and settings captured for that operation. Branch summarization settings are unaffected.
 

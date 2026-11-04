@@ -14,7 +14,7 @@ import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import type { LoadExtensionsResult } from "../src/core/extensions/index.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
-import { SettingsManager } from "../src/core/settings-manager.ts";
+import { type Settings, SettingsManager } from "../src/core/settings-manager.ts";
 import { runRpcMode } from "../src/modes/rpc/rpc-mode.ts";
 import { createInMemoryModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
 import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.ts";
@@ -88,6 +88,8 @@ async function createRuntimeHost(options: {
 	responseDelayMs: number;
 	model?: Model<any>;
 	extensionsResult?: LoadExtensionsResult;
+	settings?: Partial<Settings>;
+	seedPrePromptCompaction?: boolean;
 }): Promise<{
 	runtimeHost: AgentSessionRuntime;
 	cleanup: () => Promise<void>;
@@ -120,7 +122,9 @@ async function createRuntimeHost(options: {
 	});
 
 	const sessionManager = SessionManager.inMemory();
-	const settingsManager = SettingsManager.create(tempDir, tempDir);
+	const settingsManager = options.settings
+		? SettingsManager.inMemory(options.settings)
+		: SettingsManager.create(tempDir, tempDir);
 	const authStorage = AuthStorage.create(join(tempDir, "auth.json"));
 	const modelRegistry = await createInMemoryModelRegistry(authStorage);
 	if (options.withAuth) {
@@ -135,6 +139,17 @@ async function createRuntimeHost(options: {
 		modelRuntime: getModelRuntime(modelRegistry),
 		resourceLoader: createTestResourceLoader({ extensionsResult: options.extensionsResult }),
 	});
+
+	if (options.seedPrePromptCompaction) {
+		sessionManager.appendMessage({ role: "user", content: "old prompt", timestamp: Date.now() - 2 });
+		const assistant = createAssistantMessage("old response");
+		sessionManager.appendMessage({
+			...assistant,
+			timestamp: Date.now() - 1,
+			usage: { ...assistant.usage, input: 3000, totalTokens: 3000 },
+		});
+		session.refreshContext();
+	}
 
 	const runtimeHost = {
 		session,
@@ -222,6 +237,42 @@ describe("RPC prompt response semantics", () => {
 	});
 
 	// #9098: a successful prompt may start an agent run or be consumed by an extension.
+	it("emits one failure response without a started disposition when pre-prompt compaction fails", async () => {
+		const baseModel = getModel("anthropic", "claude-sonnet-4-5");
+		if (!baseModel) throw new Error("Test model not found");
+		const { lineHandler, cleanup } = await startRpcMode({
+			withAuth: true,
+			responseDelayMs: 0,
+			model: { ...baseModel, contextWindow: 2600, maxTokens: 100 },
+			settings: { compaction: { enabled: true, reserveTokens: 400, keepRecentTokens: 1 } },
+			seedPrePromptCompaction: true,
+			extensionsResult: await createTestExtensionsResult([
+				(pi) => {
+					pi.on("session_before_compact", () => ({ cancel: true }));
+				},
+			]),
+		});
+
+		try {
+			lineHandler(JSON.stringify({ id: "barrier-failed", type: "prompt", message: "must be rejected" }));
+
+			await vi.waitFor(() => {
+				expect(getPromptResponses(rpcIo.outputLines, "barrier-failed")).toEqual([
+					{
+						id: "barrier-failed",
+						type: "response",
+						command: "prompt",
+						success: false,
+						error: "Compaction cancelled",
+					},
+				]);
+			});
+			expect(parseOutputLines(rpcIo.outputLines).filter((line) => line.type === "agent_start")).toHaveLength(0);
+		} finally {
+			await cleanup();
+		}
+	});
+
 	it("emits one started response when prompt preflight succeeds", async () => {
 		const { lineHandler, cleanup } = await startRpcMode({ withAuth: true, responseDelayMs: 0 });
 

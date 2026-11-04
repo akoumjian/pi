@@ -13,6 +13,35 @@ describe("compaction model overrides", () => {
 		expect(manager.getCompactionSettings(model)).toEqual(defaults);
 	});
 
+	it("treats configured token settings as ceilings for positive context windows", () => {
+		const manager = SettingsManager.inMemory();
+		expect(manager.getCompactionSettings({ ...model, contextWindow: 8192 })).toEqual({
+			enabled: true,
+			reserveTokens: 2048,
+			keepRecentTokens: 3072,
+		});
+
+		manager.applyOverrides({
+			compaction: {
+				reserveTokens: 1000,
+				keepRecentTokens: 2000,
+				modelOverrides: { [modelKey]: { reserveTokens: 500, keepRecentTokens: 750 } },
+			},
+		});
+		expect(manager.getCompactionSettings({ ...model, contextWindow: 8192 })).toEqual({
+			enabled: true,
+			reserveTokens: 500,
+			keepRecentTokens: 750,
+		});
+	});
+
+	it("leaves resolved settings unchanged for unknown and nonpositive context windows", () => {
+		const manager = SettingsManager.inMemory();
+		expect(manager.getCompactionSettings(model)).toEqual(defaults);
+		expect(manager.getCompactionSettings({ ...model, contextWindow: 0 })).toEqual(defaults);
+		expect(manager.getCompactionSettings({ ...model, contextWindow: -1 })).toEqual(defaults);
+	});
+
 	it("resolves each field independently and keeps individual getters consistent", () => {
 		const manager = SettingsManager.inMemory({
 			compaction: {

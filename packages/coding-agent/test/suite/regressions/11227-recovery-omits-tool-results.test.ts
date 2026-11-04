@@ -74,6 +74,9 @@ describe("issue #11227 recovery omits tool results with their tool call", () => 
 
 		const requestRoles = requestMessages.map((message) => message.role);
 		expect(requestRoles).not.toContain("toolResult");
-		expect(requestMessages.some((m) => m.role === "assistant" && m.stopReason === "length")).toBe(false);
+		expect(requestMessages.some((message) => message.role === "assistant" && message.stopReason === "length")).toBe(
+			false,
+		);
+		expect(harness.faux.state.callCount).toBe(1);
 	});
 });

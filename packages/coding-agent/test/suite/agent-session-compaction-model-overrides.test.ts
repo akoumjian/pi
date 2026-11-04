@@ -64,7 +64,7 @@ describe("AgentSession compaction model overrides", () => {
 				],
 			});
 			harnesses.push(harness);
-			const recentUserId = seedHistory(harness, path === "pre-prompt" ? 2500 : 650);
+			const recentUserId = seedHistory(harness, path === "pre-prompt" ? 3500 : 650);
 
 			if (path === "manual") {
 				await harness.session.compact();
@@ -75,7 +75,7 @@ describe("AgentSession compaction model overrides", () => {
 								fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" }),
 								fauxAssistantMessage("recovered"),
 							]
-						: [fauxAssistantMessage(path === "post-run" ? "z".repeat(8000) : "done")],
+						: [fauxAssistantMessage(path === "post-run" ? "z".repeat(10_000) : "done")],
 				);
 				await harness.session.prompt("continue");
 			}
@@ -83,7 +83,7 @@ describe("AgentSession compaction model overrides", () => {
 			expect(preparations).toHaveLength(1);
 			expect(preparations[0]?.preparation.settings).toEqual({
 				enabled: path !== "manual",
-				reserveTokens: 2000,
+				reserveTokens: 1000,
 				keepRecentTokens: 150,
 			});
 			expect(preparations[0]?.reason).toBe(
@@ -133,7 +133,7 @@ describe("AgentSession compaction model overrides", () => {
 		await harness.session.prompt("continue on small");
 		expect(harness.eventsOfType("compaction_start")).toHaveLength(0);
 		// Retain usage from the small model: the next check must use the active big model's policy.
-		seedHistory(harness, 2500);
+		seedHistory(harness, 8000);
 		await harness.session.setModel(harness.getModel("big")!);
 		await harness.session.prompt("continue on big");
 		expect(harness.eventsOfType("compaction_end")).toHaveLength(1);

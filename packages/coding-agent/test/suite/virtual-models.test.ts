@@ -40,8 +40,9 @@ describe("AgentSession virtual models", () => {
 		const requests: ModelRouteRequest[] = [];
 		const harness = await createHarness({
 			...options,
+			settings: options.settings,
 			models: [
-				{ id: "small", contextWindow: 1000 },
+				{ id: "small", contextWindow: 8000 },
 				{ id: "large", contextWindow: 50_000, maxTokens: 4000, reasoning: true },
 			],
 			tools: [echoTool],
@@ -53,7 +54,7 @@ describe("AgentSession virtual models", () => {
 						id: "auto",
 						name: "Auto",
 						thinkingLevels: ["low", "high"],
-						contextWindow: 1000,
+						contextWindow: 8000,
 						route(request, ctx) {
 							requests.push(request);
 							return route(request, ctx);
@@ -219,13 +220,13 @@ describe("AgentSession virtual models", () => {
 		harness.setResponses([fauxAssistantMessage("short answer"), fauxAssistantMessage("long answer")]);
 		await harness.session.prompt("hello");
 
-		// About 20k tokens exceed the virtual model's declared 1k window but fit the large model's 50k.
+		// About 20k tokens exceed the virtual model's declared 8k window but fit the large model's 50k.
 		await harness.session.prompt("x".repeat(80_000));
 
 		expect(harness.eventsOfType("compaction_start")).toHaveLength(0);
 	});
 
-	it("compacts before a request routed to a model with a smaller window", async () => {
+	it("compacts before a request routed to a model whose full projection exceeds its window", async () => {
 		const { harness, dispatched } = await createRoutedHarness(defaultRoute, {
 			settings: { compaction: { keepRecentTokens: 1, reserveTokens: 0 } },
 			extensionFactories: [
@@ -238,7 +239,7 @@ describe("AgentSession virtual models", () => {
 		});
 		let compactedBeforeSmall = false;
 		harness.setResponses([
-			fauxAssistantMessage("y".repeat(8000)),
+			fauxAssistantMessage("y".repeat(32_000)),
 			() => {
 				compactedBeforeSmall = harness.eventsOfType("compaction_end").length === 1;
 				return fauxAssistantMessage("small answer");
@@ -247,11 +248,11 @@ describe("AgentSession virtual models", () => {
 		await harness.session.prompt("hello");
 		expect(harness.eventsOfType("compaction_start")).toHaveLength(0);
 
-		// About 2k tokens fit the large model that answered last, but not the small model's 1k window.
+		// The full projection fits the large model that answered last, but overflows the small physical model.
 		harness.session.setThinkingLevel("low");
 		await harness.session.prompt("next");
 
-		expect(harness.eventsOfType("compaction_start").map((event) => event.reason)).toEqual(["threshold"]);
+		expect(harness.eventsOfType("compaction_start").map((event) => event.reason)).toEqual(["overflow"]);
 		expect(compactedBeforeSmall).toBe(true);
 		expect(dispatched().at(-1)).toBe("faux/small:off");
 	});
@@ -280,10 +281,10 @@ describe("AgentSession virtual models", () => {
 			},
 		]);
 
-		// About 2k tokens fit the large model of the first turn, but not the small model of the second.
-		await harness.session.prompt("x".repeat(8000));
+		// The full projection fits the large model of the first turn, but overflows the small model of the second.
+		await harness.session.prompt("x".repeat(32_000));
 
-		expect(harness.eventsOfType("compaction_start").map((event) => event.reason)).toEqual(["threshold"]);
+		expect(harness.eventsOfType("compaction_start").map((event) => event.reason)).toEqual(["overflow"]);
 		expect(compactedBeforeSmall).toBe(true);
 		expect(dispatched()).toEqual(["faux/large:high", "faux/small:off"]);
 	});
@@ -298,7 +299,7 @@ describe("AgentSession virtual models", () => {
 
 		await harness.session.prompt("hello");
 
-		// One per request, one between the turns, and one for the compaction check after the run.
+		// One per request, one between turns, and one post-run threshold check. No compaction is attempted.
 		expect(projections).toHaveBeenCalledTimes(4);
 	});
 

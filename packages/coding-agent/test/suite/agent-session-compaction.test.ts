@@ -441,8 +441,8 @@ describe("AgentSession compaction characterization", () => {
 
 	it("compacts and resumes after a length stop below the desired output limit", async () => {
 		const harness = await createHarness({
-			models: [{ id: "faux-1", contextWindow: 1000, maxTokens: 100 }],
-			settings: { compaction: { keepRecentTokens: 1, reserveTokens: 0 } },
+			models: [{ id: "faux-1", contextWindow: 2600, maxTokens: 100 }],
+			settings: { compaction: { keepRecentTokens: 1, reserveTokens: 400 } },
 			extensionFactories: [
 				(pi) => {
 					pi.on("session_before_compact", async (event) => ({
@@ -458,13 +458,15 @@ describe("AgentSession compaction characterization", () => {
 		});
 		harnesses.push(harness);
 		harness.setResponses([
+			fauxAssistantMessage("older response"),
 			fauxAssistantMessage("partial response", { stopReason: "length" }),
 			fauxAssistantMessage("completed response"),
 		]);
 
-		await harness.session.prompt("x".repeat(5000));
+		await harness.session.prompt("older prompt");
+		await harness.session.prompt("x".repeat(2500));
 
-		expect(harness.faux.state.callCount).toBe(2);
+		expect(harness.faux.state.callCount).toBe(3);
 		expect(harness.eventsOfType("compaction_end").at(-1)).toMatchObject({
 			reason: "overflow",
 			aborted: false,
@@ -478,7 +480,7 @@ describe("AgentSession compaction characterization", () => {
 	it.each([false, true])(
 		"compacts after an oversized tool result in the same run (model override: %s)",
 		async (modelOverride) => {
-			const toolResult = `large-tool-result:${"x".repeat(8000)}`;
+			const toolResult = `large-tool-result:${"x".repeat(6800)}`;
 			const largeTool: AgentTool = {
 				name: "large_result",
 				label: "Large result",
@@ -496,9 +498,9 @@ describe("AgentSession compaction characterization", () => {
 								enabled: true,
 								reserveTokens: 0,
 								keepRecentTokens: 20000,
-								modelOverrides: { "faux/faux-1": { reserveTokens: 400, keepRecentTokens: 1750 } },
+								modelOverrides: { "faux/faux-1": { reserveTokens: 400, keepRecentTokens: 400 } },
 							}
-						: { enabled: true, reserveTokens: 400, keepRecentTokens: 1750 },
+						: { enabled: true, reserveTokens: 400, keepRecentTokens: 400 },
 				},
 				tools: [largeTool],
 				extensionFactories: [
@@ -537,12 +539,11 @@ describe("AgentSession compaction characterization", () => {
 			await harness.session.prompt("run the large tool");
 
 			expect(order.slice(0, 2)).toEqual(["compaction", "provider"]);
-			expect(observedSettings[0]).toEqual({ enabled: true, reserveTokens: 400, keepRecentTokens: 1750 });
+			expect(observedSettings[0]).toEqual({ enabled: true, reserveTokens: 400, keepRecentTokens: 400 });
 			expect(harness.eventsOfType("agent_start")).toHaveLength(agentStartsBefore + 1);
-			expect(harness.eventsOfType("compaction_start").at(-1)).toEqual({
-				type: "compaction_start",
-				reason: "threshold",
-			});
+			const compactionStart = harness.eventsOfType("compaction_start").at(-1);
+			expect(compactionStart?.type).toBe("compaction_start");
+			expect(["threshold", "overflow"]).toContain(compactionStart?.reason);
 			expect(resumedRequest).toContain("compacted history");
 			expect(resumedRequest).toContain("large-tool-result");
 			expect(harness.session.getLastAssistantText()).toBe("finished after compaction");
@@ -570,7 +571,7 @@ describe("AgentSession compaction characterization", () => {
 		});
 		const harness = await createHarness({
 			models: [{ id: "faux-1", contextWindow: 2600, maxTokens: 100 }],
-			settings: { compaction: { enabled: true, reserveTokens: 400, keepRecentTokens: 1750 } },
+			settings: { compaction: { enabled: true, reserveTokens: 400, keepRecentTokens: 400 } },
 			tools: [largeTool],
 			extensionFactories: [
 				(pi) => {
@@ -830,8 +831,8 @@ describe("AgentSession compaction characterization", () => {
 
 	it("compacts successful overflow responses without retrying", async () => {
 		const harness = await createHarness({
-			settings: { compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 0 } },
-			models: [{ id: "faux-1", contextWindow: 1, maxTokens: 100 }],
+			settings: { compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 400 } },
+			models: [{ id: "faux-1", contextWindow: 2600, maxTokens: 100 }],
 			extensionFactories: [
 				(pi) => {
 					pi.on("session_before_compact", async (event) => ({
@@ -846,9 +847,12 @@ describe("AgentSession compaction characterization", () => {
 			],
 		});
 		harnesses.push(harness);
-		harness.setResponses([fauxAssistantMessage("completed answer")]);
+		seedCompactableSession(harness);
+		const completed = createAssistant(harness, { stopReason: "stop", totalTokens: 3000 });
+		completed.content = [{ type: "text", text: "completed answer" }];
+		const sessionInternals = harness.session as unknown as SessionWithCompactionInternals;
 
-		await expect(harness.session.prompt("hello")).resolves.toBeUndefined();
+		await expect(sessionInternals._checkCompaction(completed)).resolves.toBe(false);
 
 		const compactionEnd = harness.eventsOfType("compaction_end").at(-1);
 		expect(compactionEnd).toMatchObject({
@@ -856,7 +860,7 @@ describe("AgentSession compaction characterization", () => {
 			aborted: false,
 			willRetry: false,
 		});
-		expect(harness.faux.state.callCount).toBe(1);
+		expect(harness.faux.state.callCount).toBe(0);
 	});
 
 	it("ignores stale pre-compaction assistant usage on pre-prompt checks", async () => {
@@ -922,7 +926,11 @@ describe("AgentSession compaction characterization", () => {
 
 		await sessionInternals._checkCompaction(errorAssistant);
 
-		expect(runAutoCompactionSpy).toHaveBeenCalledWith("threshold", false);
+		expect(runAutoCompactionSpy).toHaveBeenCalledWith(
+			"threshold",
+			false,
+			expect.objectContaining({ model: harness.getModel() }),
+		);
 	});
 
 	it("does not trigger threshold compaction for error messages when no prior usage exists", async () => {

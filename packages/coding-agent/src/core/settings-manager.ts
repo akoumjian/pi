@@ -879,16 +879,33 @@ export class SettingsManager {
 		return this.getCompactionTokenSetting("keepRecentTokens", model);
 	}
 
-	/** Resolve each token setting through model override, ordinary setting, then built-in default. */
-	getCompactionSettings(model?: Pick<Model<string>, "provider" | "id">): {
+	/**
+	 * Resolve each token setting through model override, ordinary setting, then built-in default.
+	 * Configured token values are ceilings: positive known context windows clamp reserve to one
+	 * quarter of the window, then clamp retained recent context to half of the remaining budget.
+	 */
+	getCompactionSettings(
+		model?: Pick<Model<string>, "provider" | "id"> & Partial<Pick<Model<string>, "contextWindow">>,
+	): {
 		enabled: boolean;
 		reserveTokens: number;
 		keepRecentTokens: number;
 	} {
+		const resolvedReserve = this.getCompactionReserveTokens(model);
+		const resolvedKeepRecent = this.getCompactionKeepRecentTokens(model);
+		const contextWindow = model?.contextWindow;
+		if (contextWindow !== undefined && contextWindow > 0) {
+			const reserveTokens = Math.min(resolvedReserve, Math.floor(contextWindow / 4));
+			return {
+				enabled: this.getCompactionEnabled(),
+				reserveTokens,
+				keepRecentTokens: Math.min(resolvedKeepRecent, Math.floor((contextWindow - reserveTokens) / 2)),
+			};
+		}
 		return {
 			enabled: this.getCompactionEnabled(),
-			reserveTokens: this.getCompactionReserveTokens(model),
-			keepRecentTokens: this.getCompactionKeepRecentTokens(model),
+			reserveTokens: resolvedReserve,
+			keepRecentTokens: resolvedKeepRecent,
 		};
 	}
 
