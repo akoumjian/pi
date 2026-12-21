@@ -163,6 +163,31 @@ describe("AgentSessionRuntime characterization", () => {
 		expect(persistedAssistant.usage.cost.total).toBe(0.123);
 	});
 
+	it("reports held inputs discarded by new and switch without transferring notices", async () => {
+		const { runtime } = await createRuntimeForTest(() => {});
+		await runtime.session.prompt("initial");
+		const old = runtime.session.sessionFile!;
+		for (const action of ["new", "switch"]) {
+			const prior = runtime.session;
+			prior.agent.queueDelivery = "hold";
+			await prior.sendCustomMessage(
+				{ customType: "worker-run", content: "unsent", display: true },
+				{ triggerTurn: true },
+			);
+			await prior.sendCustomMessage(
+				{ customType: "aside", content: "not transferred", display: false },
+				{ deliverAs: "nextTurn" },
+			);
+			expect(prior.pendingMessageCount).toBe(1);
+			const result = action === "new" ? await runtime.newSession() : await runtime.switchSession(old);
+			expect(result).toEqual({ cancelled: false, discardedInputCount: 1 });
+			expect(prior.pendingMessageCount).toBe(0);
+			expect(runtime.session.pendingMessageCount).toBe(0);
+			await runtime.session.prompt("replacement");
+			expect(runtime.session.messages.some((m) => m.role === "custom")).toBe(false);
+		}
+	});
+
 	it("settles the active response before session replacement", async () => {
 		let toolStarted!: () => void;
 		const toolStartedPromise = new Promise<void>((resolve) => {

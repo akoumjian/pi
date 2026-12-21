@@ -164,7 +164,7 @@ export class AgentSessionRuntime {
 		return { cancelled: result?.cancel === true };
 	}
 
-	private async teardownCurrent(reason: SessionShutdownEvent["reason"], targetSessionFile?: string): Promise<void> {
+	private async teardownCurrent(reason: SessionShutdownEvent["reason"], targetSessionFile?: string): Promise<number> {
 		// Settle any active response first so the aborted turn (including tool
 		// results) is persisted to the outgoing session before it is replaced.
 		await this.session.abort();
@@ -173,8 +173,10 @@ export class AgentSessionRuntime {
 			reason,
 			targetSessionFile,
 		});
+		const discarded = this.session.discardNativeInput();
 		this.beforeSessionInvalidate?.();
 		this.session.dispose();
+		return discarded;
 	}
 
 	private apply(result: CreateAgentSessionRuntimeResult): void {
@@ -200,7 +202,7 @@ export class AgentSessionRuntime {
 			withSession?: (ctx: ReplacedSessionContext) => Promise<void>;
 			projectTrustContextFactory?: (cwd: string) => ProjectTrustContext;
 		},
-	): Promise<{ cancelled: boolean }> {
+	): Promise<{ cancelled: boolean; discardedInputCount?: number }> {
 		const beforeResult = await this.emitBeforeSwitch("resume", sessionPath);
 		if (beforeResult.cancelled) {
 			return beforeResult;
@@ -209,7 +211,7 @@ export class AgentSessionRuntime {
 		const previousSessionFile = this.session.sessionFile;
 		const sessionManager = SessionManager.open(sessionPath, undefined, options?.cwdOverride);
 		assertSessionCwdExists(sessionManager, this.cwd);
-		await this.teardownCurrent("resume", sessionManager.getSessionFile());
+		const discardedInputCount = await this.teardownCurrent("resume", sessionManager.getSessionFile());
 		this.apply(
 			await this.createRuntime({
 				cwd: sessionManager.getCwd(),
@@ -220,14 +222,14 @@ export class AgentSessionRuntime {
 			}),
 		);
 		await this.finishSessionReplacement(options?.withSession);
-		return { cancelled: false };
+		return { cancelled: false, ...(discardedInputCount ? { discardedInputCount } : {}) };
 	}
 
 	async newSession(options?: {
 		parentSession?: string;
 		setup?: (sessionManager: SessionManager) => Promise<void>;
 		withSession?: (ctx: ReplacedSessionContext) => Promise<void>;
-	}): Promise<{ cancelled: boolean }> {
+	}): Promise<{ cancelled: boolean; discardedInputCount?: number }> {
 		const beforeResult = await this.emitBeforeSwitch("new");
 		if (beforeResult.cancelled) {
 			return beforeResult;
@@ -242,7 +244,7 @@ export class AgentSessionRuntime {
 			sessionManager.newSession({ parentSession: options.parentSession });
 		}
 
-		await this.teardownCurrent("new", sessionManager.getSessionFile());
+		const discardedInputCount = await this.teardownCurrent("new", sessionManager.getSessionFile());
 		this.apply(
 			await this.createRuntime({
 				cwd: this.cwd,
@@ -256,7 +258,7 @@ export class AgentSessionRuntime {
 			this.session.refreshContext();
 		}
 		await this.finishSessionReplacement(options?.withSession);
-		return { cancelled: false };
+		return { cancelled: false, ...(discardedInputCount ? { discardedInputCount } : {}) };
 	}
 
 	async fork(

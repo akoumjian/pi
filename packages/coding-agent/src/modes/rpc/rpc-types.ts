@@ -7,7 +7,13 @@
 
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ImageContent, JsonValue, Model } from "@earendil-works/pi-ai";
-import type { PromptDisposition, QueuedInputDisposition, SessionStats } from "../../core/agent-session.ts";
+import type {
+	ClearedQueue,
+	PromptDisposition,
+	QueuedInputDisposition,
+	QueuedNotice,
+	SessionStats,
+} from "../../core/agent-session.ts";
 import type { BashResult } from "../../core/bash-executor.ts";
 import type { CompactionResult } from "../../core/compaction/index.ts";
 import type { SessionEntry, SessionTreeNode } from "../../core/session-manager.ts";
@@ -105,7 +111,10 @@ export interface RpcSessionState {
 	sessionName?: string;
 	autoCompactionEnabled: boolean;
 	messageCount: number;
+	/** Queue counts and previews exclude separately staged nextTurn input. */
 	pendingMessageCount: number;
+	pendingNotices?: QueuedNotice[];
+	queueHeld?: boolean;
 }
 
 // ============================================================================
@@ -139,9 +148,15 @@ export type RpcResponse =
 			type: "response";
 			command: "clear_queue";
 			success: true;
-			data: { steering: string[]; followUp: string[] };
+			data: ClearedQueue;
 	  }
-	| { id?: string; type: "response"; command: "new_session"; success: true; data: { cancelled: boolean } }
+	| {
+			id?: string;
+			type: "response";
+			command: "new_session";
+			success: true;
+			data: { cancelled: boolean; discardedInputCount?: number };
+	  }
 
 	// State
 	| { id?: string; type: "response"; command: "get_state"; success: true; data: RpcSessionState }
@@ -205,7 +220,13 @@ export type RpcResponse =
 	// Session
 	| { id?: string; type: "response"; command: "get_session_stats"; success: true; data: SessionStats }
 	| { id?: string; type: "response"; command: "export_html"; success: true; data: { path: string } }
-	| { id?: string; type: "response"; command: "switch_session"; success: true; data: { cancelled: boolean } }
+	| {
+			id?: string;
+			type: "response";
+			command: "switch_session";
+			success: true;
+			data: { cancelled: boolean; discardedInputCount?: number };
+	  }
 	| { id?: string; type: "response"; command: "fork"; success: true; data: { text: string; cancelled: boolean } }
 	| { id?: string; type: "response"; command: "clone"; success: true; data: { cancelled: boolean } }
 	| {

@@ -125,7 +125,13 @@ Response:
 }
 ```
 
-To implement interactive Esc behavior, send `clear_queue` before `abort`, then restore the returned text in the client editor. `abort` continues queued messages when they remain in the session.
+For ordinary providers, send `clear_queue` before `abort` to restore queued text to the editor. For providers using `pendingToolContinuation`, send `abort` first to keep input inspectable. After interruption, the memory-only queue stays held until explicitly cleared. `get_state` and `queue_update` expose `queueHeld` and `pendingNotices` for native queue delivery. Each notice includes `customType`, `receipt` (session-local sequence), `receivedAt` (milliseconds), `delivery` (`steer`, `followUp` or non-triggering `context`) and `display`. Only visible notices include `text`; raw details are never included. Late `steer` and `followUp` notices join the queue without triggering a run.
+
+While held and idle, `prompt` returns `success:false` instead of queuing or starting inference, even with a streaming behavior. Direct `steer` and `follow_up` can still enqueue text in receipt order. In those lanes, extension notifications with omitted `triggerTurn` join as non-triggering context. A queue receipt is not an acknowledgement of delivery.
+
+An extension's explicit `deliverAs: "nextTurn"` is separate from the held FIFO. It never starts inference, is not listed in previews or counts, and survives `clear_queue`. It can enter the next prepared prompt, even after selecting a different model or provider. Replacing the session drops it without counting it as discarded held input.
+
+Notices in the held FIFO can only be discarded, never delivered. `clear_queue` returns them in optional `discardedNotices` with the same redaction. Restore only `steering` and `followUp` user text; never turn notices into user prompts. Clearing does not repair a poisoned agy session. Successful `new_session` and `switch_session` responses include `discardedInputCount` when they discard pending native input. Fork, clone and import report this count via `queue_update` and the UI warning only. No queued notice survives a crash. See [native interruptions](custom-provider.md#after-an-interruption-with-held-input).
 
 ### new_session
 

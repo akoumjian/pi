@@ -20,6 +20,7 @@ function createTreeUI() {
 		sessionManager,
 		settingsManager: SettingsManager.inMemory(),
 		session: {
+			agent: { queueDelivery: "normal" },
 			isStreaming: false,
 			isCompacting: false,
 			abort: vi.fn(async () => {

@@ -7,7 +7,12 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ImageContent, JsonValue } from "@earendil-works/pi-ai";
-import type { PromptDisposition, QueuedInputDisposition, SessionStats } from "../../core/agent-session.ts";
+import type {
+	ClearedQueue,
+	PromptDisposition,
+	QueuedInputDisposition,
+	SessionStats,
+} from "../../core/agent-session.ts";
 import type { BashResult } from "../../core/bash-executor.ts";
 import type { CompactionResult } from "../../core/compaction/index.ts";
 import type { SessionEntry, SessionTreeNode } from "../../core/session-manager.ts";
@@ -351,9 +356,10 @@ export class RpcClient {
 	}
 
 	/**
-	 * Clear queued steering and follow-up messages, returning their text.
+	 * Clear queued steering and follow-up messages, returning user text and notice discards.
+	 * Does not clear separately staged nextTurn input or recover an interrupted provider session.
 	 */
-	async clearQueue(): Promise<{ steering: string[]; followUp: string[] }> {
+	async clearQueue(): Promise<ClearedQueue> {
 		const response = await this.send({ type: "clear_queue" });
 		return this.getData(response);
 	}
@@ -363,7 +369,7 @@ export class RpcClient {
 	 * @param parentSession - Optional parent session path for lineage tracking
 	 * @returns Object with `cancelled: true` if an extension cancelled the new session
 	 */
-	async newSession(parentSession?: string): Promise<{ cancelled: boolean }> {
+	async newSession(parentSession?: string): Promise<{ cancelled: boolean; discardedInputCount?: number }> {
 		const response = await this.send({ type: "new_session", parentSession });
 		return this.getData(response);
 	}
@@ -505,7 +511,7 @@ export class RpcClient {
 	 * Switch to a different session file.
 	 * @returns Object with `cancelled: true` if an extension cancelled the switch
 	 */
-	async switchSession(sessionPath: string): Promise<{ cancelled: boolean }> {
+	async switchSession(sessionPath: string): Promise<{ cancelled: boolean; discardedInputCount?: number }> {
 		const response = await this.send({ type: "switch_session", sessionPath });
 		return this.getData(response);
 	}

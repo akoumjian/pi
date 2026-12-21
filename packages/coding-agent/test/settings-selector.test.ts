@@ -167,6 +167,55 @@ describe("SettingsSelectorComponent", () => {
 		expect(output).toContain("→   high");
 	});
 
+	it("accepts existing void-returning model override callbacks", () => {
+		const calls: string[] = [];
+		const callbacks: Pick<SettingsCallbacks, "onModelThinkingLevelChange" | "onModelThinkingLevelRemove"> = {
+			onModelThinkingLevelChange(provider, model, level): void {
+				calls.push(`${provider}/${model}:${level}`);
+			},
+			onModelThinkingLevelRemove(provider, model): void {
+				calls.push(`${provider}/${model}`);
+			},
+		};
+		expect(callbacks.onModelThinkingLevelChange("test", "fixture", "low")).not.toBe(false);
+		expect(callbacks.onModelThinkingLevelRemove("test", "fixture")).not.toBe(false);
+		expect(calls).toEqual(["test/fixture:low", "test/fixture"]);
+	});
+
+	it("does not change the displayed override after refused set and clear callbacks", async () => {
+		harness = await createHarness({ models: [{ id: "thinking-model", reasoning: true }] });
+		const model = harness.getModel();
+		const key = `${model.provider}/${model.id}`;
+		const change = vi.fn(() => false);
+		const remove = vi.fn(() => false);
+		const config = {
+			defaultModel: key,
+			availableDefaultModels: [model],
+			thinkingLevel: "high",
+			modelThinkingLevels: { [key]: "medium" },
+		} as unknown as SettingsConfig;
+		const callbacks = {
+			onCancel: () => {},
+			onModelThinkingLevelChange: change,
+			onModelThinkingLevelRemove: remove,
+		} as unknown as SettingsCallbacks;
+		const list = new SettingsSelectorComponent(config, callbacks).getSettingsList();
+		list.selectItem("model-thinking");
+		list.handleInput("\r");
+		list.handleInput("\r");
+		list.handleInput("\x1b[B");
+		list.handleInput("\r");
+		expect(change).toHaveBeenCalledWith(model.provider, model.id, "high");
+		list.handleInput("\r");
+		expect(stripAnsi(list.render(120).join("\n"))).toContain("→ ✓ medium");
+		for (let i = 0; i < 8 && !stripAnsi(list.render(120).join("\n")).includes("→   (clear override)"); i++)
+			list.handleInput("\x1b[B");
+		list.handleInput("\r");
+		expect(remove).toHaveBeenCalledWith(model.provider, model.id);
+		list.handleInput("\r");
+		expect(stripAnsi(list.render(120).join("\n"))).toContain("→ ✓ medium");
+	});
+
 	it("pages a searchable submenu with selection page keys (#7629)", () => {
 		const onSelect = vi.fn();
 		const submenu = new SelectSubmenu(
