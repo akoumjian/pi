@@ -69,6 +69,7 @@ import type { McpServerConfig, McpServerRegistry, RegisteredMcpServer } from "..
 import type { CustomMessage } from "../messages.ts";
 import type { ModelRegistry } from "../model-registry.ts";
 import type { ScopedModel } from "../model-resolver.ts";
+import type { ProviderConfigInput } from "../provider-composer.ts";
 import type {
 	BranchSummaryEntry,
 	CompactionEntry,
@@ -324,6 +325,8 @@ export interface ExtensionUIContext {
 // ============================================================================
 
 export interface ContextUsage {
+	/** Occupancy is supplied by the provider, not estimated from the session transcript. */
+	providerManaged?: true;
 	/** Estimated context tokens, or null if unknown (e.g. right after compaction, before next LLM response). */
 	tokens: number | null;
 	contextWindow: number;
@@ -470,6 +473,7 @@ export interface ExtensionCommandContext extends ExtensionContext {
  * This is passed to `withSession()` callbacks on `newSession()`, `fork()`, and `switchSession()`.
  */
 export interface ReplacedSessionContext extends ExtensionCommandContext {
+	/** As with ExtensionAPI.sendMessage, nextTurn stages separate context, not held FIFO input. */
 	sendMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
@@ -1771,14 +1775,18 @@ export interface ExtensionAPI {
 		options?: ExtensionHostRequestOptions,
 	): Promise<TResponse>;
 
-	/** Send a custom message to the session. */
+	/**
+	 * Send a custom message. Explicit nextTurn stages context outside the held FIFO and its previews/counts.
+	 * It starts no turn, survives clearQueue and can reach a later model/provider. Session replacement
+	 * drops it without a held discard count.
+	 */
 	sendMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
 	): void;
 
 	/**
-	 * Send a user message to the agent. Always triggers a turn.
+	 * Send a user message to the agent. While interrupted native input is held, refusal is reported via extension_error.
 	 * When the agent is streaming, use deliverAs to specify how to queue the message.
 	 * Set expandPromptTemplates to dispatch extension commands and expand skill commands and prompt templates.
 	 */
@@ -1831,6 +1839,7 @@ export interface ExtensionAPI {
 	/**
 	 * Set the model for the current session without changing the configured default for new sessions.
 	 * Returns false if authentication is not configured for the model's provider.
+	 * Rejects during an active pendingToolContinuation provider run, even for the current model. Await or return the promise.
 	 */
 	setModel(model: Model<any>): Promise<boolean>;
 
@@ -1839,7 +1848,8 @@ export interface ExtensionAPI {
 
 	/**
 	 * Set the thinking level (clamped to model capabilities) for the current session without changing the configured default
-	 * for new sessions.
+	 * for new sessions. Throws synchronously if the effective level would change during an active run
+	 * owned by a provider with pendingToolContinuation. Wait for settlement before changing it.
 	 */
 	setThinkingLevel(level: ThinkingLevel): void;
 
@@ -1973,6 +1983,14 @@ export interface ExtensionVirtualModel<TState = unknown> extends Omit<VirtualMod
 
 /** Configuration for registering a provider via pi.registerProvider(). */
 export interface ProviderConfig {
+	/** Defer input while this provider's native prompt is awaiting its Pi tool result. */
+	pendingToolContinuation?: ProviderConfigInput["pendingToolContinuation"];
+	/**
+	 * Opt into native context management for all models on this provider. Pi retains
+	 * its transcript but skips its own compaction and transcript budget checks.
+	 * Return current context occupancy (never per-call usage), or undefined if unknown.
+	 */
+	providerManagedContext?: ProviderConfigInput["providerManagedContext"];
 	/** Display name for the provider in UI. */
 	name?: string;
 	/** Base URL for the API endpoint. Required when defining models. */

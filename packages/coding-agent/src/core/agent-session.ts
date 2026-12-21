@@ -208,6 +208,19 @@ type WithParentToolCallId<E> = E extends {
 	? E & { parentToolCallId?: string }
 	: E;
 
+/** Redacted native-queue receipt for RPC and UI; never an input to another turn. */
+export interface QueuedNotice {
+	customType: string;
+	delivery: "steer" | "followUp" | "context";
+	receipt: number;
+	receivedAt: number;
+	display: boolean;
+	/** Only present for visible messages. Raw details and image data never leave the trusted queue. */
+	text?: string;
+}
+
+export type ClearedQueue = { steering: string[]; followUp: string[]; discardedNotices?: QueuedNotice[] };
+
 /** Session-specific events that extend the core AgentEvent */
 export type AgentSessionEvent =
 	| WithParentToolCallId<Exclude<AgentEvent, { type: "agent_end" }>>
@@ -221,6 +234,11 @@ export type AgentSessionEvent =
 			type: "queue_update";
 			steering: readonly string[];
 			followUp: readonly string[];
+			/** Native FIFO input, including non-triggering context, excluding explicit nextTurn messages. */
+			pendingInputCount?: number;
+			pendingNotices?: QueuedNotice[];
+			queueHeld?: boolean;
+			discardedInputCount?: number;
 	  }
 	| { type: "compaction_start"; reason: "manual" | "threshold" | "overflow" }
 	| { type: "entry_appended"; entry: SessionEntry }
@@ -425,6 +443,13 @@ export class AgentSession {
 	private _pendingNextTurnMessages: CustomMessage[] = [];
 	/** Context-only custom messages queued during a run, flushed once the current turn's tool results are in. */
 	private _pendingCustomMessages: CustomMessage[] = [];
+	/** Bound to one provider registration and one running Pi session. Never persisted or replayed. */
+	private _nativeInput?: {
+		sessionId: string;
+		provider: string;
+		modelId: string;
+		pending: (sessionId: string, modelId: string) => string | undefined;
+	};
 
 	// Compaction state
 	private _compactionAbortController: AbortController | undefined = undefined;
@@ -540,6 +565,7 @@ export class AgentSession {
 		// Always subscribe to agent events for internal handling
 		// (session persistence, extensions, auto-compaction, retry logic)
 		this._unsubscribeAgent = this.agent.subscribe(this._handleAgentEvent);
+		this.agent.onNativeQueueReset = () => this.discardNativeInput();
 		this._installAgentToolHooks();
 		this._installAgentNextTurnRefresh();
 		this._installAgentRequestProjection();
@@ -821,9 +847,14 @@ export class AgentSession {
 		return Math.max(usageBackedTokens, forcedPromptTokens);
 	}
 
+	/** A native session's Pi transcript is a mirror, not its outgoing context. */
+	private _providerContext(model: Model<string> | undefined) {
+		return model && this._modelRuntime.getRegisteredProviderConfig(model.provider)?.providerManagedContext;
+	}
+
 	/** Whether `projection`, the current session projection, exceeds the compaction threshold of `model`. */
 	private _exceedsCompactionThreshold(model: Model<any>, projection: SessionProjection): boolean {
-		if (model.contextWindow <= 0) return false;
+		if (this._providerContext(model) || model.contextWindow <= 0) return false;
 		return shouldCompact(
 			this._estimateProviderProjectionTokens(projection),
 			model.contextWindow,
@@ -886,6 +917,7 @@ export class AgentSession {
 	private _installAgentRequestProjection(): void {
 		const previousPrepareRequest = this.agent.prepareRequest;
 		this.agent.prepareRequest = async (request, signal) => {
+			this._assertNativeOwner();
 			const failed = this._failedResponse;
 			this._failedResponse = undefined;
 			const prepare = async () => {
@@ -994,9 +1026,41 @@ export class AgentSession {
 		return boundary.continue;
 	}
 
+	private _assertNativeOwner(): void {
+		const owner = this._nativeInput;
+		if (!owner) return;
+		if (
+			owner.sessionId !== this.sessionId ||
+			owner.provider !== this.model?.provider ||
+			owner.modelId !== this.model.id ||
+			owner.pending !== this._modelRuntime.getRegisteredProviderConfig(owner.provider)?.pendingToolContinuation
+		) {
+			this.agent.queueDelivery = "hold";
+			throw new Error("Provider changed during a native turn. Queued input was not sent.");
+		}
+	}
+
 	private _installAgentBoundaryHooks(): void {
 		const previousFinishTurn = this.agent.finishTurn;
 		this.agent.finishTurn = async (turn, signal) => {
+			const owner = this._nativeInput;
+			if (owner) {
+				// A provider segment ending in toolUse need not be a completed native prompt.
+				// Hold both steering polls (including the poll after preparation) and context flush.
+				this.agent.queueDelivery = "hold";
+				if (turn.message.stopReason !== "error" && turn.message.stopReason !== "aborted" && !signal?.aborted) {
+					this._assertNativeOwner();
+					const id = owner.pending(owner.sessionId, owner.modelId);
+					if (id === undefined) this.agent.queueDelivery = "ordered";
+					else if (
+						turn.message.provider !== owner.provider ||
+						turn.message.model !== owner.modelId ||
+						!turn.toolResults.some((result) => result.toolCallId === id)
+					) {
+						throw new Error("Native continuation does not match this turn's tool results.");
+					}
+				}
+			}
 			this._boundaryDispatchedMessages.add(turn.message);
 			const extensionContinue = await this._dispatchTurnEndBoundary(turn.message, turn.toolResults);
 			const previousDecision = await previousFinishTurn?.(turn, signal);
@@ -1153,11 +1217,19 @@ export class AgentSession {
 		}
 	}
 
-	private _emitQueueUpdate(): void {
+	private _emitQueueUpdate(discardedInputCount?: number): void {
 		this._emit({
 			type: "queue_update",
+			...(discardedInputCount ? { discardedInputCount } : {}),
 			steering: [...this._steeringMessages],
 			followUp: [...this._followUpMessages],
+			...(this.agent.queueDelivery === "normal"
+				? {}
+				: {
+						pendingInputCount: this.pendingMessageCount,
+						pendingNotices: this.getPendingNotices(),
+						queueHeld: this.agent.queueDelivery === "hold",
+					}),
 		});
 	}
 
@@ -1310,12 +1382,16 @@ export class AgentSession {
 		// extension and listener dispatch above also picks up messages that turn_end
 		// handlers queued.
 		if (event.type === "turn_end") {
+			if (this._nativeInput && this._agentRunAbortRequested) this.agent.queueDelivery = "hold";
+			if (this.agent.queueDelivery === "ordered") this._assertNativeOwner();
 			this._flushPendingCustomMessages();
 		}
+		if (this._nativeInput && event.type === "message_end" && event.message.role === "custom") this._emitQueueUpdate();
 	};
 
 	private _willRetryAfterAgentEnd(event: Extract<AgentEvent, { type: "agent_end" }>): boolean {
-		if (this._agentRunAbortRequested || this._nextTurnCompactionFailed) return false;
+		if (this._agentRunAbortRequested || this._nextTurnCompactionFailed || this.agent.queueDelivery === "hold")
+			return false;
 		const settings = this.settingsManager.getRetrySettings();
 		if (!settings.enabled || this._retryAttempt >= settings.maxRetries) {
 			return false;
@@ -1541,6 +1617,7 @@ export class AgentSession {
 			"This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().",
 		);
 		this._disconnectFromAgent();
+		this.agent.onNativeQueueReset = undefined;
 		this._eventListeners = [];
 		if (this._cacheWarmer) {
 			this._cacheWarmer.onWarmed = undefined;
@@ -1993,6 +2070,11 @@ export class AgentSession {
 	 * @param onStarted Called once the run's messages are prepared, before the first request.
 	 */
 	private async _startRun(trigger: BeforeAgentStartTrigger, onStarted?: () => void): Promise<void> {
+		if (this.agent.queueDelivery === "hold") {
+			throw new Error(
+				"Undelivered input remains after a native turn. Inspect and clear the queue before starting another run.",
+			);
+		}
 		this._isAgentRunActive = true;
 		this._agentRunAbortRequested = false;
 		this._nextTurnCompactionFailed = false;
@@ -2019,6 +2101,12 @@ export class AgentSession {
 		// The run records the loadout in the transcript; restored tools that did not register by now
 		// are dropped, so a tool that never registers does not stay pending.
 		this._pendingToolNames.clear();
+		const model = this.model;
+		const pending = model && this._modelRuntime.getRegisteredProviderConfig(model.provider)?.pendingToolContinuation;
+		if (model && pending) {
+			this._nativeInput = { sessionId: this.sessionId, provider: model.provider, modelId: model.id, pending };
+			this.agent.queueDelivery = "ordered";
+		}
 		try {
 			await this.agent.prompt(messages);
 			while (!this._agentRunAbortRequested) {
@@ -2043,7 +2131,23 @@ export class AgentSession {
 			this._failedResponse = undefined;
 			this._runSystemPromptOptions = undefined;
 			this._flushPendingBashMessages();
+			if (this._nativeInput && this._agentRunAbortRequested) this.agent.queueDelivery = "hold";
 			this._flushPendingCustomMessages();
+			if (this._nativeInput) {
+				this._nativeInput = undefined;
+				if (this.agent.pendingInputCount) {
+					this.agent.queueDelivery = "hold";
+					this._emitQueueUpdate();
+					try {
+						this._extensionUIContext?.notify?.(
+							"Native turn interrupted. Queued input remains unsent in memory. Inspect and clear it before continuing.",
+							"warning",
+						);
+					} catch {
+						// A stale UI must not prevent agent_settled or leave abort waiters blocked.
+					}
+				} else this.agent.queueDelivery = "normal";
+			}
 			// Clear before settlement can wake abort waiters and start a later explicit run.
 			this._nextTurnCompactionFailed = false;
 			await this._emitAgentSettled();
@@ -2116,7 +2220,9 @@ export class AgentSession {
 			this._finishCancelledRetry();
 			return false;
 		}
-		if (this._nextTurnCompactionFailed) return false;
+		if (this._nextTurnCompactionFailed || this.agent.queueDelivery === "hold") return false;
+		// A terminal agent_end handler may queue context immediately before a trigger.
+		if (this._nativeInput) this._flushPendingCustomMessages();
 		if (!message) return this.agent.hasQueuedMessages();
 
 		if (this._isRetryableError(message) && (await this._prepareRetry(message))) {
@@ -2149,6 +2255,7 @@ export class AgentSession {
 	}
 
 	private async _runBeforeSettleBoundary(): Promise<boolean> {
+		if (this.agent.queueDelivery === "hold") return false;
 		if (!this._extensionRunner.hasHandlers("agent_before_settle")) return this.agent.hasQueuedMessages();
 		this._isBeforeSettle = true;
 		this._abortDuringBeforeSettle = false;
@@ -2443,7 +2550,6 @@ export class AgentSession {
 	 */
 	private async _queueSteer(text: string, images?: ImageContent[]): Promise<void> {
 		this._steeringMessages.push(text);
-		this._emitQueueUpdate();
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images) {
 			content.push(...images);
@@ -2453,6 +2559,7 @@ export class AgentSession {
 			content,
 			timestamp: Date.now(),
 		});
+		this._emitQueueUpdate();
 	}
 
 	/**
@@ -2460,12 +2567,12 @@ export class AgentSession {
 	 */
 	private async _queueFollowUp(text: string, images?: ImageContent[]): Promise<void> {
 		this._followUpMessages.push(text);
-		this._emitQueueUpdate();
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images) {
 			content.push(...images);
 		}
 		this.agent.followUp({ role: "user", content, timestamp: Date.now() });
+		this._emitQueueUpdate();
 	}
 
 	/**
@@ -2486,14 +2593,16 @@ export class AgentSession {
 	/**
 	 * Send a custom message to the session. Creates a CustomMessageEntry.
 	 *
-	 * Handles four cases:
+	 * Explicit nextTurn stages context separately, even when held. It starts no inference,
+	 * survives queue clearing, and can enter a later prompt after a model/provider switch.
+	 * Otherwise, held input stays in the FIFO without dispatch. Outside a hold:
 	 * - Streaming: queues message, processed when loop pulls from queue
 	 * - Streaming + triggerTurn false: appended to state/session once the current turn ends
 	 * - Not streaming + triggerTurn: appends to state/session, starts new turn
 	 * - Not streaming + no trigger: appends to state/session, no turn
 	 *
 	 * @param message Custom message with customType, content, display, details
-	 * @param options.triggerTurn If true and not streaming, triggers a new LLM turn
+	 * @param options.triggerTurn Starts a new turn when true and idle, except for nextTurn or held input
 	 * @param options.deliverAs Delivery mode: "steer", "followUp", or "nextTurn"
 	 */
 	async sendCustomMessage<T = unknown>(
@@ -2511,12 +2620,20 @@ export class AgentSession {
 		} satisfies CustomMessage<T>;
 		if (options?.deliverAs === "nextTurn") {
 			this._pendingNextTurnMessages.push(appMessage);
+		} else if (this.agent.queueDelivery === "hold" && !this.isStreaming) {
+			// Senders have already claimed these notifications. Keep their exact
+			// receipt and trigger intent without starting a run or acknowledging delivery.
+			if (!options?.triggerTurn) this.agent.queueContext(appMessage);
+			else if (options.deliverAs === "followUp") this.agent.followUp(appMessage);
+			else this.agent.steer(appMessage);
+			this._emitQueueUpdate();
 		} else if (this.isStreaming && options?.triggerTurn !== false) {
 			if (options?.deliverAs === "followUp") {
 				this.agent.followUp(appMessage);
 			} else {
 				this.agent.steer(appMessage);
 			}
+			if (this._nativeInput) this._emitQueueUpdate();
 		} else if (options?.triggerTurn) {
 			if (this._isEmittingAgentSettled) {
 				return new Promise<void>((resolve, reject) => {
@@ -2536,7 +2653,10 @@ export class AgentSession {
 			// result, which providers that validate message order reject on replay. Defer
 			// to the end of the turn. Nothing is emitted yet: message events must not
 			// describe messages the session tree does not contain.
-			this._pendingCustomMessages.push(appMessage);
+			if (this._nativeInput) {
+				this.agent.queueContext(appMessage);
+				this._emitQueueUpdate();
+			} else this._pendingCustomMessages.push(appMessage);
 		} else {
 			this._appendCustomMessage(appMessage);
 		}
@@ -2559,6 +2679,14 @@ export class AgentSession {
 	 * Called once the current turn's tool results are in agent state and session history.
 	 */
 	private _flushPendingCustomMessages(): void {
+		if (this._nativeInput) {
+			if (this.agent.queueDelivery === "hold") return;
+			const context = this.agent.takeQueuedContext();
+			for (const message of context) {
+				if (message.role === "custom") this._appendCustomMessage(message);
+			}
+			if (context.length) this._emitQueueUpdate();
+		}
 		if (this._pendingCustomMessages.length === 0) return;
 
 		const pending = this._pendingCustomMessages;
@@ -2569,7 +2697,7 @@ export class AgentSession {
 	}
 
 	/**
-	 * Send a user message to the agent. Always triggers a turn.
+	 * Send a user message to the agent. Refused while interrupted native input is held.
 	 * When the agent is streaming, use deliverAs to specify how to queue the message.
 	 *
 	 * @param content User message content (string or content array)
@@ -2608,23 +2736,57 @@ export class AgentSession {
 		});
 	}
 
-	/**
-	 * Clear all queued messages and return them.
-	 * Useful for restoring to editor when user aborts.
-	 * @returns Object with steering and followUp arrays
-	 */
-	clearQueue(): { steering: string[]; followUp: string[] } {
+	/** Safe UI/RPC preview. Custom notices are never converted to user instructions. */
+	getPendingNotices(): QueuedNotice[] {
+		if (this.agent.queueDelivery === "normal") return [];
+		return this.agent.getQueuedEntries().flatMap(({ message, order, delivery }) => {
+			if (message.role !== "custom") return [];
+			return [
+				{
+					customType: message.customType,
+					receipt: order,
+					receivedAt: message.timestamp,
+					delivery,
+					display: message.display,
+					...(message.display ? { text: contentText(message.content, "\n") } : {}),
+				},
+			];
+		});
+	}
+
+	/** Report explicit native-queue loss before reset or session replacement. */
+	discardNativeInput(): number {
+		if (this.agent.queueDelivery === "normal" || !this.agent.pendingInputCount) return 0;
+		const count = this.agent.pendingInputCount;
+		const { discardedNotices } = this.clearQueue();
+		try {
+			this._extensionUIContext?.notify?.(
+				`Discarded ${count} unsent input(s), including ${discardedNotices?.length ?? 0} custom notice(s), on session reset.`,
+				"warning",
+			);
+		} catch {
+			// A stale UI must not interrupt session replacement after shutdown.
+		}
+		return count;
+	}
+
+	/** Clear the FIFO, not nextTurn context. Return user text separately from display-filtered notice discards. */
+	clearQueue(): ClearedQueue {
+		const discardedInputCount = this.agent.queueDelivery === "normal" ? 0 : this.agent.pendingInputCount;
+		const discardedNotices = this.getPendingNotices();
 		const steering = [...this._steeringMessages];
 		const followUp = [...this._followUpMessages];
 		this._steeringMessages = [];
 		this._followUpMessages = [];
 		this.agent.clearAllQueues();
-		this._emitQueueUpdate();
-		return { steering, followUp };
+		if (!this._nativeInput) this.agent.queueDelivery = "normal";
+		this._emitQueueUpdate(discardedInputCount);
+		return { steering, followUp, ...(discardedNotices.length ? { discardedNotices } : {}) };
 	}
 
-	/** Number of pending messages (includes both steering and follow-up) */
+	/** Pending steering and follow-up messages, plus native FIFO context. Excludes nextTurn. */
 	get pendingMessageCount(): number {
+		if (this.agent.queueDelivery !== "normal") return this.agent.pendingInputCount;
 		return this._steeringMessages.length + this._followUpMessages.length;
 	}
 
@@ -2647,6 +2809,7 @@ export class AgentSession {
 	 */
 	async abort(): Promise<void> {
 		if (this._isAgentRunActive) {
+			if (this._nativeInput) this.agent.queueDelivery = "hold";
 			this._agentRunAbortRequested = true;
 		}
 		this.abortRetry();
@@ -2668,6 +2831,17 @@ export class AgentSession {
 	// Model Management
 	// =========================================================================
 
+	/** Synchronous preflight for UI callbacks that would otherwise mutate settings before refusal. */
+	get nativeSelectionLock(): string | undefined {
+		return this._nativeInput
+			? "Wait for the native turn to finish or cancel it before changing models or thinking levels."
+			: undefined;
+	}
+
+	private _assertCanSwitchNativeModel(): void {
+		if (this.nativeSelectionLock) throw new Error(this.nativeSelectionLock);
+	}
+
 	private async _emitModelSelect(
 		nextModel: Model<any>,
 		previousModel: Model<any> | undefined,
@@ -2686,7 +2860,7 @@ export class AgentSession {
 	 * Set model directly.
 	 * Validates that auth is configured and saves to the session transcript.
 	 * Persists to global defaults only when options.persist is true.
-	 * @throws Error if no auth is configured for the model
+	 * @throws Error if no auth is configured, or during an active native run (even for the current model).
 	 */
 	async setModel(model: Model<any>, options: ModelMutationOptions = {}): Promise<void> {
 		if (!(await this._modelRuntime.checkAuth(model.provider))) {
@@ -2695,6 +2869,7 @@ export class AgentSession {
 
 		const previousModel = this.model;
 		const thinkingLevel = this._getThinkingLevelForModelSwitch(model);
+		this._assertCanSwitchNativeModel();
 		this.agent.state.model = model;
 		this.sessionManager.appendModelChange(model.provider, model.id);
 		if (options.persist) {
@@ -2762,6 +2937,7 @@ export class AgentSession {
 		const thinkingLevel = this._getThinkingLevelForModelSwitch(next.model, next.thinkingLevel);
 
 		// Apply model
+		this._assertCanSwitchNativeModel();
 		this.agent.state.model = next.model;
 		this.sessionManager.appendModelChange(next.model.provider, next.model.id);
 		if (options.persist) {
@@ -2797,6 +2973,7 @@ export class AgentSession {
 		const nextModel = availableModels[nextIndex];
 
 		const thinkingLevel = this._getThinkingLevelForModelSwitch(nextModel);
+		this._assertCanSwitchNativeModel();
 		this.agent.state.model = nextModel;
 		this.sessionManager.appendModelChange(nextModel.provider, nextModel.id);
 		if (options.persist) {
@@ -2830,6 +3007,7 @@ export class AgentSession {
 		// Only persist if actually changing
 		const previousLevel = this.agent.state.thinkingLevel;
 		const isChanging = effectiveLevel !== previousLevel;
+		if (isChanging) this._assertCanSwitchNativeModel();
 
 		this.agent.state.thinkingLevel = effectiveLevel;
 
@@ -2976,7 +3154,8 @@ export class AgentSession {
 	 * @param customInstructions Optional instructions for the compaction summary
 	 */
 	async compact(customInstructions?: string): Promise<CompactionResult> {
-		await this.abort();
+		// A rejected manual command must not abort a native turn.
+		if (!this._providerContext(this.model)) await this.abort();
 		this._compactionAbortController = new AbortController();
 		this._emit({ type: "compaction_start", reason: "manual" });
 		let fromExtension = false;
@@ -2988,6 +3167,9 @@ export class AgentSession {
 				throw new Error(formatNoModelSelectedMessage());
 			}
 
+			if (this._providerContext(model)) {
+				throw new Error(`${model.provider} manages its own context. Pi compaction is unavailable.`);
+			}
 			const settings = this.settingsManager.getCompactionSettings(model);
 			const pathEntries = this.sessionManager.getBranch();
 
@@ -3170,6 +3352,9 @@ export class AgentSession {
 		// physical model that produced the message supplies the limits and compaction settings.
 		const messageModel = this._modelForMessage(assistantMessage);
 		const compactionModel = messageModel ?? this.model;
+		// Apply to the current selection, not the previous provider when switching away.
+		// Return before recovery can omit a length/overflow response or retry the turn.
+		if (this._providerContext(compactionModel)) return false;
 		const settings = this.settingsManager.getCompactionSettings(compactionModel);
 		if (!settings.enabled) return false;
 
@@ -4546,6 +4731,22 @@ export class AgentSession {
 		if (!model) return undefined;
 
 		const contextWindow = model.contextWindow ?? 0;
+		const providerContext = this._providerContext(model);
+		if (providerContext) {
+			const snapshot = providerContext(this.sessionId, model.id);
+			if (
+				snapshot &&
+				Number.isSafeInteger(snapshot.size) &&
+				snapshot.size > 0 &&
+				Number.isSafeInteger(snapshot.used) &&
+				snapshot.used >= 0 &&
+				snapshot.used <= snapshot.size
+			) {
+				const { used, size } = snapshot;
+				return { providerManaged: true, tokens: used, contextWindow: size, percent: (used / size) * 100 };
+			}
+			return { providerManaged: true, tokens: null, contextWindow, percent: null };
+		}
 		if (contextWindow <= 0) return undefined;
 
 		// After compaction, the last assistant usage reflects pre-compaction context size.

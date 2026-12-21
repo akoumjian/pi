@@ -5,6 +5,7 @@ import { type CredentialStore, createModels, type Provider } from "@earendil-wor
 import lockfile from "proper-lockfile";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { AuthStorage, FileAuthStorageBackend } from "../src/core/auth-storage.ts";
+import * as paths from "../src/utils/paths.ts";
 
 describe("AuthStorage", () => {
 	const tempDir = join(tmpdir(), `pi-test-auth-storage-${Date.now()}-${Math.random().toString(36).slice(2)}`);
@@ -113,10 +114,34 @@ describe("AuthStorage", () => {
 		expect(lockSpy).toHaveBeenCalledTimes(2);
 	});
 
+	test("detects same-size auth edits even when the file revision does not advance", async () => {
+		// In-place writes can share dev, ino, size, mtime and ctime within one filesystem tick.
+		vi.spyOn(paths, "getFileRevision").mockReturnValue("same-tick");
+		writeAuthJson({ anthropic: { type: "api_key", key: "old" } });
+		const storage = AuthStorage.create(authJsonPath);
+		const lockSpy = vi.spyOn(lockfile, "lock");
+		await expect(storage.read("anthropic")).resolves.toEqual({ type: "api_key", key: "old" });
+		expect(lockSpy).not.toHaveBeenCalled();
+
+		writeAuthJson({ anthropic: { type: "api_key", key: "new" } });
+		await expect(storage.read("anthropic")).resolves.toEqual({ type: "api_key", key: "new" });
+		await expect(storage.read("anthropic")).resolves.toEqual({ type: "api_key", key: "new" });
+		expect(lockSpy).toHaveBeenCalledTimes(1);
+
+		const syncLock = vi.spyOn(lockfile, "lockSync");
+		AuthStorage.create(authJsonPath);
+		expect(syncLock).not.toHaveBeenCalled();
+		writeAuthJson({ anthropic: { type: "api_key", key: "end" } });
+		AuthStorage.create(authJsonPath);
+		expect(syncLock).toHaveBeenCalledTimes(1);
+		await expect(storage.read("anthropic")).resolves.toEqual({ type: "api_key", key: "end" });
+		expect(lockSpy).toHaveBeenCalledTimes(1);
+	});
+
 	test("keeps a coalesced reload alive while another credential reader is waiting", async () => {
 		writeAuthJson({ anthropic: { type: "api_key", key: "old" } });
 		const storage = AuthStorage.create(authJsonPath);
-		writeAuthJson({ anthropic: { type: "api_key", key: "new" } });
+		writeAuthJson({ anthropic: { type: "api_key", key: "mid" } });
 		let grantLock: (() => void) | undefined;
 		const lockGranted = new Promise<void>((resolve) => {
 			grantLock = resolve;
@@ -133,6 +158,10 @@ describe("AuthStorage", () => {
 
 		firstController.abort();
 		await expect(first).rejects.toMatchObject({ name: "AbortError" });
+		expect(lockSpy).toHaveBeenCalledTimes(1);
+		expect(release).not.toHaveBeenCalled();
+		// The remaining reader must use the content at lock acquisition, not the earlier cache check.
+		writeAuthJson({ anthropic: { type: "api_key", key: "new" } });
 		grantLock?.();
 		await expect(second).resolves.toEqual({ type: "api_key", key: "new" });
 		expect(lockSpy).toHaveBeenCalledTimes(1);

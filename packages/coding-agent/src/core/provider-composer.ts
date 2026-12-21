@@ -91,6 +91,10 @@ export type ProviderModelConfig = ProviderChatModelConfig | ProviderImageModelCo
 
 /** Input type for the extension registerProvider API. */
 export interface ProviderConfigInput {
+	/** Stable per provider instance. Return the exact Pi call ID awaiting a native continuation, if any. */
+	pendingToolContinuation?: (sessionId: string, modelId: string) => string | undefined;
+	/** Presence delegates context management for this provider to its native sessions. */
+	providerManagedContext?: (sessionId: string, modelId: string) => { used: number; size: number } | undefined;
 	name?: string;
 	baseUrl?: string;
 	apiKey?: string;

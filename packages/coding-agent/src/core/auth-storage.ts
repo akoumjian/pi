@@ -3,6 +3,7 @@
  * Provider auth orchestration belongs to ModelRuntime and pi-ai Models.
  */
 
+import { hash } from "node:crypto";
 import type { AuthOperationOptions, Credential, CredentialInfo, CredentialStore } from "@earendil-works/pi-ai";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
@@ -42,9 +43,28 @@ type AuthFileReload = {
 	readers: number;
 };
 
+type AuthFileRevision = { metadata: string; digest: string };
+
+function authFileRevision(path: string | undefined, content: string | undefined): AuthFileRevision | undefined {
+	if (!path || content === undefined) return undefined;
+	const metadata = getFileRevision(path);
+	return metadata === undefined ? undefined : { metadata, digest: hash("sha256", content) };
+}
+
+function matchesAuthFile(path: string, revision: AuthFileRevision | undefined): boolean {
+	if (!revision || getFileRevision(path) !== revision.metadata) return false;
+	// Same-size in-place writes can share both timestamps. Only reuse an identical
+	// locked snapshot; never parse or publish credentials from this unlocked check.
+	try {
+		return hash("sha256", readFileSync(path)) === revision.digest;
+	} catch {
+		return false;
+	}
+}
+
 type AuthFileReadState = {
 	data: AuthStorageData;
-	revision?: string;
+	revision?: AuthFileRevision;
 	reload?: AuthFileReload;
 };
 
@@ -338,10 +358,7 @@ export class AuthStorage implements CredentialStore {
 		if (authPath && !sharedAuthFileReadState) {
 			sharedAuthFileReadState = { authPath, readState: this.readState };
 		}
-		if (authPath) {
-			const revision = getFileRevision(authPath);
-			if (revision !== undefined && revision === this.readState.revision) return;
-		}
+		if (authPath && matchesAuthFile(authPath, this.readState.revision)) return;
 		this.reload();
 	}
 
@@ -367,7 +384,7 @@ export class AuthStorage implements CredentialStore {
 		return JSON.parse(stripBom(content)) as AuthStorageData;
 	}
 
-	private updateReadState(data: AuthStorageData, revision?: string): void {
+	private updateReadState(data: AuthStorageData, revision?: AuthFileRevision): void {
 		this.readState.data = data;
 		this.readState.revision = revision;
 	}
@@ -377,11 +394,11 @@ export class AuthStorage implements CredentialStore {
 	 */
 	reload(): void {
 		let content: string | undefined;
-		let revision: string | undefined;
+		let revision: AuthFileRevision | undefined;
 		try {
 			this.storage.withLock((current) => {
 				content = current;
-				revision = this.authPath ? getFileRevision(this.authPath) : undefined;
+				revision = authFileRevision(this.authPath, current);
 				return { result: undefined };
 			});
 			this.updateReadState(this.parseStorageData(content), revision);
@@ -393,8 +410,7 @@ export class AuthStorage implements CredentialStore {
 	private async reloadFromStorageAsync(options?: AuthOperationOptions): Promise<AuthStorageData> {
 		return this.storage.withLockAsync(async (content) => {
 			const currentData = this.parseStorageData(content);
-			const revision = this.authPath ? getFileRevision(this.authPath) : undefined;
-			this.updateReadState(currentData, revision);
+			this.updateReadState(currentData, authFileRevision(this.authPath, content));
 			return { result: currentData };
 		}, options);
 	}
@@ -405,8 +421,7 @@ export class AuthStorage implements CredentialStore {
 			const reload = this.reloadFromStorageAsync(options);
 			return options?.signal ? reload : reload.catch(() => this.readState.data);
 		}
-		const revision = getFileRevision(this.authPath);
-		if (revision !== undefined && revision === this.readState.revision) return this.readState.data;
+		if (matchesAuthFile(this.authPath, this.readState.revision)) return this.readState.data;
 		if (!this.readState.reload) {
 			const controller = new AbortController();
 			const reload: AuthFileReload = {
@@ -453,13 +468,13 @@ export class AuthStorage implements CredentialStore {
 		options?: AuthOperationOptions,
 	): Promise<Credential | undefined> {
 		let latestData = this.readState.data;
-		let revision: string | undefined;
+		let revision: AuthFileRevision | undefined;
 		const result = await this.storage.withLockAsync(async (content) => {
 			const currentData = this.parseStorageData(content);
 			const next = await fn(currentData[provider]);
 			if (next === undefined) {
 				latestData = currentData;
-				revision = this.authPath ? getFileRevision(this.authPath) : undefined;
+				revision = authFileRevision(this.authPath, content);
 				return { result: currentData[provider] };
 			}
 

@@ -103,6 +103,9 @@ export interface SettingsConfig {
 	warnings: WarningSettings;
 }
 
+/** Legacy callbacks return nothing. Only an explicit false vetoes a displayed override change. */
+type OverrideCallback<Args extends unknown[]> = ((...args: Args) => void) | ((...args: Args) => boolean);
+
 export interface SettingsCallbacks {
 	onAutoCompactChange: (enabled: boolean) => void;
 	onShowImagesChange: (enabled: boolean) => void;
@@ -116,8 +119,8 @@ export interface SettingsCallbacks {
 	onSessionShareDestinationChange: (destination: SessionShareDestination) => void;
 	onHttpIdleTimeoutMsChange: (timeoutMs: number) => void;
 	onCacheWarmingModeChange: (mode: CacheWarmingMode) => void;
-	onModelThinkingLevelChange: (provider: string, modelId: string, level: ThinkingLevel) => void;
-	onModelThinkingLevelRemove: (provider: string, modelId: string) => void;
+	onModelThinkingLevelChange: OverrideCallback<[provider: string, modelId: string, level: ThinkingLevel]>;
+	onModelThinkingLevelRemove: OverrideCallback<[provider: string, modelId: string]>;
 	onThemeChange: (theme: string) => void;
 	onThemePreview?: (theme: string) => void;
 	onHideThinkingBlockChange: (hidden: boolean) => void;
@@ -697,14 +700,17 @@ export class SettingsSelectorComponent extends Container {
 							const model = defaultModelByValue.get(selections.model);
 							if (!model) return;
 							if (selections.level === CLEAR_OVERRIDE_VALUE) {
-								callbacks.onModelThinkingLevelRemove(model.provider, model.id);
+								if (callbacks.onModelThinkingLevelRemove(model.provider, model.id) === false) return;
 								delete currentModelThinkingLevels[selections.model];
 							} else {
-								callbacks.onModelThinkingLevelChange(
-									model.provider,
-									model.id,
-									selections.level as ThinkingLevel,
-								);
+								if (
+									callbacks.onModelThinkingLevelChange(
+										model.provider,
+										model.id,
+										selections.level as ThinkingLevel,
+									) === false
+								)
+									return;
 								currentModelThinkingLevels[selections.model] = selections.level as ThinkingLevel;
 							}
 						},

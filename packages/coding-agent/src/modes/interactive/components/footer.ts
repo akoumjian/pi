@@ -114,6 +114,8 @@ export class FooterComponent implements Component {
 			cached.entryCount === entryCount &&
 			cached.limitsModel === limitsModel
 		) {
+			// Native occupancy can change or become unknown without a Pi transcript append.
+			if (cached.contextUsage?.providerManaged) cached.contextUsage = this.session.getContextUsage();
 			return cached;
 		}
 
@@ -198,10 +200,9 @@ export class FooterComponent implements Component {
 		// Colorize context percentage based on usage
 		let contextPercentStr: string;
 		const autoIndicator = this.autoCompactEnabled ? " (auto)" : "";
-		const contextPercentDisplay =
-			contextPercent === "?"
-				? `?/${formatTokens(contextWindow)}${autoIndicator}`
-				: `${contextPercent}%/${formatTokens(contextWindow)}${autoIndicator}`;
+		const contextPercentDisplay = contextUsage?.providerManaged
+			? `${contextUsage.tokens === null ? "?" : `last ${formatTokens(contextUsage.tokens)}`}/${formatTokens(contextWindow)}`
+			: `${contextPercent === "?" ? "?" : `${contextPercent}%`}/${formatTokens(contextWindow)}${autoIndicator}`;
 		if (contextPercentValue > 90) {
 			contextPercentStr = theme.fg("error", contextPercentDisplay);
 		} else if (contextPercentValue > 70) {

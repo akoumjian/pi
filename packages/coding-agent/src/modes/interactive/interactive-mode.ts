@@ -2384,10 +2384,16 @@ export class InteractiveMode {
 			for (const [shortcutStr, shortcut] of shortcuts) {
 				// Cast to KeyId - extension shortcuts use the same format
 				if (matchesKey(data, shortcutStr as KeyId)) {
-					// Run handler async, don't block input
-					Promise.resolve(shortcut.handler(createContext())).catch((err) => {
+					const context = createContext();
+					const report = (err: unknown) => {
 						this.showError(`Shortcut handler error: ${err instanceof Error ? err.message : String(err)}`);
-					});
+					};
+					// Keep synchronous invocation order, but handle throws before a promise exists too.
+					try {
+						Promise.resolve(shortcut.handler(context)).catch(report);
+					} catch (err) {
+						report(err);
+					}
 					return true;
 				}
 			}
@@ -2691,7 +2697,16 @@ export class InteractiveMode {
 	private addExtensionTerminalInputListener(
 		handler: (data: string) => { consume?: boolean; data?: string } | undefined,
 	): () => void {
-		const subscription = { handler, unsubscribe: this.ui.addInputListener(handler) };
+		const guarded = (data: string) => {
+			try {
+				return handler(data);
+			} catch (err) {
+				this.showError(`Terminal input handler error: ${err instanceof Error ? err.message : String(err)}`);
+				// A failed listener did not consume or transform input. Keep normal controls available.
+				return undefined;
+			}
+		};
+		const subscription = { handler: guarded, unsubscribe: this.ui.addInputListener(guarded) };
 		this.extensionTerminalInputSubscriptions.add(subscription);
 		return () => {
 			subscription.unsubscribe();
@@ -4601,8 +4616,13 @@ export class InteractiveMode {
 	}
 
 	private handleDequeue(): void {
+		const notices = this.session.getPendingNotices().length;
 		const restored = this.restoreQueuedMessagesToEditor();
-		if (restored === 0) {
+		if (notices) {
+			this.showStatus(
+				`Restored ${restored} user message(s) to editor. Discarded ${notices} unsent custom notice(s).`,
+			);
+		} else if (restored === 0) {
 			this.showStatus("No queued messages to restore");
 		} else {
 			this.showStatus(`Restored ${restored} queued message${restored > 1 ? "s" : ""} to editor`);
@@ -4621,6 +4641,10 @@ export class InteractiveMode {
 	}
 
 	private cycleThinkingLevel(): void {
+		if (this.session.nativeSelectionLock) {
+			this.showStatus(this.session.nativeSelectionLock);
+			return;
+		}
 		const newLevel = this.session.cycleThinkingLevel();
 		if (newLevel === undefined) {
 			this.showStatus("Current model does not support thinking");
@@ -4629,6 +4653,25 @@ export class InteractiveMode {
 			this.updateEditorBorderColor();
 			this.showStatus(`Thinking level: ${newLevel}`);
 		}
+	}
+
+	private updateModelThinkingOverride(provider: string, modelId: string, level?: ThinkingLevel): boolean {
+		const current = this.session.model;
+		const selected = current?.provider === provider && current.id === modelId;
+		if (selected && this.session.nativeSelectionLock) {
+			this.showStatus(this.session.nativeSelectionLock);
+			return false;
+		}
+		if (level === undefined) this.settingsManager.removeModelThinkingLevel(provider, modelId);
+		else this.settingsManager.setModelThinkingLevel(provider, modelId, level);
+		if (selected) {
+			this.session.setThinkingLevel(
+				level ?? this.settingsManager.getDefaultThinkingLevel() ?? DEFAULT_THINKING_LEVEL,
+			);
+			this.footer.invalidate();
+			this.updateEditorBorderColor();
+		}
+		return true;
 	}
 
 	private async cycleModel(direction: "forward" | "backward"): Promise<void> {
@@ -4821,8 +4864,15 @@ export class InteractiveMode {
 	private updatePendingMessagesDisplay(): void {
 		this.pendingMessagesContainer.clear();
 		const { steering: steeringMessages, followUp: followUpMessages } = this.getAllQueuedMessages();
-		if (steeringMessages.length > 0 || followUpMessages.length > 0) {
+		const nativeQueue = this.session.agent.queueDelivery !== "normal" && this.session.pendingMessageCount > 0;
+		if (steeringMessages.length > 0 || followUpMessages.length > 0 || nativeQueue) {
 			this.pendingMessagesContainer.addChild(new Spacer(1));
+			if (nativeQueue) {
+				const status = this.session.isStreaming ? "queued for the next safe turn" : "not sent after interruption";
+				this.pendingMessagesContainer.addChild(
+					new TruncatedText(theme.fg("dim", `${this.session.pendingMessageCount} input(s) ${status}`), 1, 0),
+				);
+			}
 			for (const message of steeringMessages) {
 				const text = theme.fg("dim", `Steering: ${message}`);
 				this.pendingMessagesContainer.addChild(new TruncatedText(text, 1, 0));
@@ -4831,13 +4881,29 @@ export class InteractiveMode {
 				const text = theme.fg("dim", `Follow-up: ${message}`);
 				this.pendingMessagesContainer.addChild(new TruncatedText(text, 1, 0));
 			}
+			const notices = nativeQueue ? this.session.getPendingNotices() : [];
+			for (const notice of notices) {
+				const label = `#${notice.receipt} ${notice.customType} (${notice.delivery}): ${notice.text ?? "[hidden]"}`;
+				this.pendingMessagesContainer.addChild(
+					new TruncatedText(theme.fg("dim", label.replace(/\p{Cc}/gu, " ")), 1, 0),
+				);
+			}
 			const dequeueHint = this.getAppKeyDisplay("app.message.dequeue");
-			const hintText = theme.fg("dim", `↳ ${dequeueHint} to edit all queued messages`);
+			const action = notices.length
+				? "to restore user text and discard queued notices"
+				: "to edit all queued messages";
+			const hintText = theme.fg("dim", `↳ ${dequeueHint} ${action}`);
 			this.pendingMessagesContainer.addChild(new TruncatedText(hintText, 1, 0));
 		}
 	}
 
 	private restoreQueuedMessagesToEditor(options?: { abort?: boolean; currentText?: string }): number {
+		// Automatic editor restoration loses custom messages. Cancel immediately,
+		// but leave this queue intact until the user explicitly dequeues it.
+		if (options?.abort && this.session.agent.queueDelivery !== "normal") {
+			void this.session.abort();
+			return 0;
+		}
 		const { steering, followUp } = this.clearAllQueues();
 		const allQueued = [...steering, ...followUp];
 		if (allQueued.length === 0) {
@@ -4886,7 +4952,7 @@ export class InteractiveMode {
 		this.updatePendingMessagesDisplay();
 
 		const restoreQueue = (error: unknown) => {
-			this.session.clearQueue();
+			if (this.session.agent.queueDelivery === "normal") this.session.clearQueue();
 			this.compactionQueuedMessages = queuedMessages;
 			this.updatePendingMessagesDisplay();
 			this.showError(
@@ -5108,27 +5174,9 @@ export class InteractiveMode {
 						this.session.setCacheWarmingMode(mode);
 						this.showStatus(`Cache warming: ${mode}`);
 					},
-					onModelThinkingLevelChange: (provider, modelId, level) => {
-						this.settingsManager.setModelThinkingLevel(provider, modelId, level);
-						// If the override is for the current model, apply it to the session too
-						const current = this.session.model;
-						if (current && current.provider === provider && current.id === modelId) {
-							this.session.setThinkingLevel(level);
-							this.footer.invalidate();
-							this.updateEditorBorderColor();
-						}
-					},
-					onModelThinkingLevelRemove: (provider, modelId) => {
-						this.settingsManager.removeModelThinkingLevel(provider, modelId);
-						// If the override was for the current model, revert to global default
-						const current = this.session.model;
-						if (current && current.provider === provider && current.id === modelId) {
-							const globalDefault = this.settingsManager.getDefaultThinkingLevel() ?? DEFAULT_THINKING_LEVEL;
-							this.session.setThinkingLevel(globalDefault);
-							this.footer.invalidate();
-							this.updateEditorBorderColor();
-						}
-					},
+					onModelThinkingLevelChange: (provider, modelId, level) =>
+						this.updateModelThinkingOverride(provider, modelId, level),
+					onModelThinkingLevelRemove: (provider, modelId) => this.updateModelThinkingOverride(provider, modelId),
 					onThemeChange: (themeSetting) => {
 						this.settingsManager.setTheme(themeSetting);
 						this.themeController.setThemeSetting(themeSetting);
@@ -5720,7 +5768,7 @@ export class InteractiveMode {
 
 					// The user committed to navigating: stop the active response first.
 					if (this.session.isStreaming) {
-						this.restoreQueuedMessagesToEditor();
+						if (this.session.agent.queueDelivery === "normal") this.restoreQueuedMessagesToEditor();
 						await this.session.abort();
 					}
 
@@ -5863,7 +5911,9 @@ export class InteractiveMode {
 			if (result.cancelled) {
 				return result;
 			}
-			this.showStatus("Resumed session");
+			this.showStatus(
+				`Resumed session${result.discardedInputCount ? `. Discarded ${result.discardedInputCount} unsent input(s).` : ""}`,
+			);
 			return result;
 		} catch (error: unknown) {
 			if (error instanceof MissingSessionCwdError) {
@@ -5880,7 +5930,9 @@ export class InteractiveMode {
 				if (result.cancelled) {
 					return result;
 				}
-				this.showStatus("Resumed session in current cwd");
+				this.showStatus(
+					`Resumed session in current cwd${result.discardedInputCount ? `. Discarded ${result.discardedInputCount} unsent input(s).` : ""}`,
+				);
 				return result;
 			}
 			return this.handleFatalRuntimeError("Failed to resume session", error);
@@ -7033,7 +7085,17 @@ export class InteractiveMode {
 				return;
 			}
 			this.chatContainer.addChild(new Spacer(1));
-			this.chatContainer.addChild(new ThemedText(() => theme.fg("accent", "✓ New session started"), 1, 1));
+			this.chatContainer.addChild(
+				new ThemedText(
+					() =>
+						theme.fg(
+							"accent",
+							`✓ New session started${result.discardedInputCount ? `. Discarded ${result.discardedInputCount} unsent input(s).` : ""}`,
+						),
+					1,
+					1,
+				),
+			);
 			this.ui.requestRender();
 		} catch (error: unknown) {
 			await this.handleFatalRuntimeError("Failed to create session", error);

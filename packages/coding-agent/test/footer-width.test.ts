@@ -172,6 +172,19 @@ describe("FooterComponent width handling", () => {
 		expect(statsLine).toContain("auto \u2022 high \u2192 gpt-5.6-luna \u2022 medium");
 	});
 
+	it("shows native context occupancy instead of Pi auto-compaction status", () => {
+		const session = createSession({ sessionName: "native" });
+		session.getContextUsage = () => ({ tokens: 721, contextWindow: 4096, percent: 17.6, providerManaged: true });
+		const footer = new FooterComponent(session, createFooterData(1));
+		const stats = stripAnsi(footer.render(120)[1]);
+		expect(stats).toContain("last 721/4.1k");
+		expect(stats).not.toContain("(auto)");
+		session.getContextUsage = () => ({ tokens: null, contextWindow: 4096, percent: null, providerManaged: true });
+		expect(stripAnsi(footer.render(120)[1])).toContain("?/4.1k");
+		session.getContextUsage = () => ({ tokens: 0, contextWindow: 4096, percent: 0, providerManaged: true });
+		expect(stripAnsi(footer.render(120)[1])).toContain("last 0/4.1k");
+	});
+
 	it("includes summary and tool result usage in the total cost", () => {
 		const session = createSession({
 			sessionName: "",

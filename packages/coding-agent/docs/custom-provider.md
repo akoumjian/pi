@@ -171,6 +171,25 @@ The provider can still customize authentication, base URLs, headers, model filte
 
 This is safer than copying a stream implementation because it preserves Pi’s message conversion, tool handling, usage accounting, cancellation, and compatibility behavior.
 
+## Continue a native prompt across Pi tools
+
+An extension provider whose request stays open while Pi executes a tool can register `pendingToolContinuation(sessionId, modelId)`. This synchronous, read-only query returns the exact Pi tool-call ID awaiting its result, or `undefined` when the provider can accept new input. Keep the function stable for this provider instance. Pi binds it to the active session, provider and model and checks the ID against the current tool batch. A stale ID or replaced provider fails closed. It does not bypass tool or continuation validation.
+
+For an opted-in provider, the input FIFO preserves receipt order for steering, follow-ups and non-triggering context in those lanes, not explicit `nextTurn` messages. Tool-result continuation runs first; user input stays visible in the queue until delivery, and `triggerTurn: false` never requests inference. Session model and thinking changes must wait for the run to finish or be cancelled. Cancel remains immediate.
+
+### After an interruption with held input
+
+- Inspect the pending area before submitting more text. Interactive prompts, `session.prompt()` and [RPC `prompt`](rpc-commands.md#prompt) refuse a new run until the queue is cleared. `session.sendUserMessage()` rejects too; extension `pi.sendUserMessage()` reports an `extension_error` rather than returning a rejected promise. Input handlers can still see text before refusal.
+- Direct `session.steer()` and `session.followUp()` (RPC `steer` and `follow_up`) can add user text to the held FIFO. Custom notices sent as `steer` or `followUp` join it in receipt order, including non-triggering context. While held and idle, omitted `triggerTurn` means non-triggering context. Even an explicit trigger cannot restart inference. Acceptance is not a `message_end` delivery receipt.
+- `session.getPendingNotices()` shows custom type, local receipt sequence, receipt time, delivery lane and text only for visible notices. Trusted code can inspect original entries via `session.agent.getQueuedInput()`. Notices in the interrupted FIFO cannot be delivered later. Explicit dequeue restores only user text to the editor and discards notices. `session.clearQueue()` returns user text and separately reports `discardedNotices`. Never turn hidden content or notices into user instructions or transfer them to another account or provider.
+- Reset and successful session replacement discard held input. New and switch results include `discardedInputCount` when applicable. Fork, clone and import report discards via the outgoing session's `queue_update` and UI warning only, not in their result. A cancelled replacement leaves the queue alone. Queued input is memory-only: a crash can lose it, and Pi does not replay it.
+
+**Exception: `deliverAs: "nextTurn"`.** This explicitly stages context separately in the session. It does not trigger inference, even with `triggerTurn: true`. It is absent from held previews and counts and survives dequeue, `clearQueue()` and RPC `clear_queue`. The next prepared prompt may include it, even after a model or provider change; `display: false` is not a privacy boundary. Session replacement drops it without adding to the held discard count. The managed async-shell and worker completion senders use `steer` or `followUp`, not `nextTurn`.
+
+Clearing the queue does **not** repair an interrupted or poisoned agy session. Check the prior effects before starting a fresh session; do not automatically repeat the prompt or tools.
+
+An opted-in provider's interrupted or failed turn is **not** automatically retried, even when its queue is empty: Pi cannot establish whether dispatch committed. Normal `turn_end` and `agent_end` events still report the outcome and `agent_settled` signals settlement; `agent_before_settle` is skipped for this interruption because it could start another request. This does not change retry or boundary behavior for ordinary providers.
+
 ## Implement custom streaming
 
 Implement `streamSimple` only when no existing API implementation can represent the service. Study the implementations under [`packages/ai/src/api`](https://github.com/earendil-works/pi/tree/main/packages/ai/src/api) first.

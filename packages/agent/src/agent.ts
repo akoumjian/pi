@@ -147,29 +147,41 @@ export interface AgentOptions {
 }
 
 class PendingMessageQueue {
-	private messages: AgentMessage[] = [];
+	private messages: { message: AgentMessage; order: number }[] = [];
 	public mode: QueueMode;
 
 	constructor(mode: QueueMode) {
 		this.mode = mode;
 	}
 
-	enqueue(message: AgentMessage): void {
-		this.messages.push(message);
+	enqueue(message: AgentMessage, order: number): void {
+		this.messages.push({ message, order });
 	}
 
-	hasItems(): boolean {
-		return this.messages.length > 0;
+	get firstOrder(): number {
+		return this.messages[0]?.order ?? Infinity;
 	}
 
-	peek(): AgentMessage[] {
-		if (this.mode === "all") return this.messages.slice();
-		const first = this.messages[0];
-		return first ? [first] : [];
+	snapshot(delivery: "steer" | "followUp" | "context") {
+		return this.messages.map((item) => ({ ...item, delivery }));
 	}
 
-	drain(): AgentMessage[] {
-		const drained = this.peek();
+	get length(): number {
+		return this.messages.length;
+	}
+
+	peek(before = Infinity): AgentMessage[] {
+		const selected: AgentMessage[] = [];
+		for (const item of this.messages) {
+			if (item.order >= before) break;
+			selected.push(item.message);
+			if (this.mode === "one-at-a-time") break;
+		}
+		return selected;
+	}
+
+	drain(before = Infinity): AgentMessage[] {
+		const drained = this.peek(before);
 		this.messages = this.messages.slice(drained.length);
 		return drained;
 	}
@@ -196,6 +208,12 @@ export class Agent {
 	private readonly listeners = new Set<(event: AgentEvent, signal: AbortSignal) => Promise<void> | void>();
 	private readonly steeringQueue: PendingMessageQueue;
 	private readonly followUpQueue: PendingMessageQueue;
+	private readonly contextQueue = new PendingMessageQueue("all");
+	private queueOrder = 0;
+	/** Hold input for an outstanding native tool result, then drain by receipt order across queues. */
+	queueDelivery: "normal" | "hold" | "ordered" = "normal";
+	/** Let the session report unsent native input before an explicit reset clears it. */
+	onNativeQueueReset?: () => void;
 
 	public convertToLlm: (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
 	public transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
@@ -306,12 +324,46 @@ export class Agent {
 
 	/** Queue a message to be injected after the current assistant turn finishes. */
 	steer(message: AgentMessage): void {
-		this.steeringQueue.enqueue(message);
+		this.steeringQueue.enqueue(message, this.queueOrder++);
 	}
 
 	/** Queue a message to run only after the agent would otherwise stop. */
 	followUp(message: AgentMessage): void {
-		this.followUpQueue.enqueue(message);
+		this.followUpQueue.enqueue(message, this.queueOrder++);
+	}
+
+	/** Queue context that must not trigger a request on its own. */
+	queueContext(message: AgentMessage): void {
+		this.contextQueue.enqueue(message, this.queueOrder++);
+	}
+
+	/** Remove only context preceding the next trigger at a safe delivery boundary. */
+	takeQueuedContext(): AgentMessage[] {
+		return this.contextQueue.drain(this.deliveryLimit(this.steeringQueue, this.followUpQueue));
+	}
+
+	/** Number of messages in these queues, including non-triggering context, not session-level nextTurn input. */
+	get pendingInputCount(): number {
+		return this.steeringQueue.length + this.followUpQueue.length + this.contextQueue.length;
+	}
+
+	/** Trusted queue snapshot in receipt order, including hidden messages and their delivery lanes. */
+	getQueuedEntries() {
+		return [
+			...this.steeringQueue.snapshot("steer"),
+			...this.followUpQueue.snapshot("followUp"),
+			...this.contextQueue.snapshot("context"),
+		].sort((left, right) => left.order - right.order);
+	}
+
+	/** Snapshot of queued messages, excluding session-level nextTurn input. */
+	getQueuedInput(): readonly AgentMessage[] {
+		return this.getQueuedEntries().map((item) => item.message);
+	}
+
+	private deliveryLimit(first: PendingMessageQueue, second: PendingMessageQueue): number {
+		if (this.queueDelivery === "hold") return 0;
+		return this.queueDelivery === "ordered" ? Math.min(first.firstOrder, second.firstOrder) : Infinity;
 	}
 
 	/** Remove all queued steering messages. */
@@ -328,15 +380,17 @@ export class Agent {
 	clearAllQueues(): void {
 		this.clearSteeringQueue();
 		this.clearFollowUpQueue();
+		this.contextQueue.clear();
 	}
 
 	/** Returns true when either queue still contains pending messages. */
 	hasQueuedMessages(): boolean {
-		return this.steeringQueue.hasItems() || this.followUpQueue.hasItems();
+		return this.steeringQueue.length > 0 || this.followUpQueue.length > 0;
 	}
 
-	/** Preview the messages selected for the next turn without consuming them. */
+	/** Normal mode previews the next selection. Ordered/held modes preview this FIFO in receipt order, not separate nextTurn input. */
 	peekQueuedMessages(): AgentMessage[] {
+		if (this.queueDelivery !== "normal") return [...this.getQueuedInput()];
 		const steering = this.steeringQueue.peek();
 		return steering.length > 0 ? steering : this.followUpQueue.peek();
 	}
@@ -366,14 +420,15 @@ export class Agent {
 			throw new Error("Agent is already processing. Wait for completion before resetting.");
 		}
 
+		if (this.queueDelivery !== "normal" && this.pendingInputCount) this.onNativeQueueReset?.();
 		const baseline = getCurrentSystemMessage(this._state.messages);
 		this._state.messages = baseline ? [baseline] : [];
 		this._state.isStreaming = false;
 		this._state.streamingMessage = undefined;
 		this._state.pendingToolCalls = new Set<string>();
 		this._state.errorMessage = undefined;
-		this.clearFollowUpQueue();
-		this.clearSteeringQueue();
+		this.clearAllQueues();
+		this.queueDelivery = "normal";
 	}
 
 	/** Start a new prompt from text, a single message, or a batch of messages. */
@@ -401,13 +456,13 @@ export class Agent {
 		}
 
 		if (lastMessage.role === "assistant") {
-			const queuedSteering = this.steeringQueue.drain();
+			const queuedSteering = this.steeringQueue.drain(this.deliveryLimit(this.followUpQueue, this.contextQueue));
 			if (queuedSteering.length > 0) {
 				await this.runPromptMessages(queuedSteering, { skipInitialSteeringPoll: true });
 				return;
 			}
 
-			const queuedFollowUps = this.followUpQueue.drain();
+			const queuedFollowUps = this.followUpQueue.drain(this.deliveryLimit(this.steeringQueue, this.contextQueue));
 			if (queuedFollowUps.length > 0) {
 				await this.runPromptMessages(queuedFollowUps);
 				return;
@@ -508,9 +563,10 @@ export class Agent {
 					skipInitialSteeringPoll = false;
 					return [];
 				}
-				return this.steeringQueue.drain();
+				return this.steeringQueue.drain(this.deliveryLimit(this.followUpQueue, this.contextQueue));
 			},
-			getFollowUpMessages: async () => this.followUpQueue.drain(),
+			getFollowUpMessages: async () =>
+				this.followUpQueue.drain(this.deliveryLimit(this.steeringQueue, this.contextQueue)),
 		};
 	}
 

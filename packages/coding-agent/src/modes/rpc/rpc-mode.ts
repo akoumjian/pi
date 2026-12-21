@@ -501,6 +501,9 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime, options: RpcM
 					autoCompactionEnabled: session.autoCompactionEnabled,
 					messageCount: session.messages.length,
 					pendingMessageCount: session.pendingMessageCount,
+					...(session.agent.queueDelivery === "normal"
+						? {}
+						: { pendingNotices: session.getPendingNotices(), queueHeld: session.agent.queueDelivery === "hold" }),
 				};
 				return success(id, "get_state", state);
 			}

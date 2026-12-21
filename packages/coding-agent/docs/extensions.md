@@ -1660,9 +1660,11 @@ pi.sendMessage({
 - `deliverAs` - Delivery mode:
   - `"steer"` (default) - Queues the message while streaming. Delivered after the current assistant turn finishes executing its tool calls, before the next LLM call.
   - `"followUp"` - Waits for agent to finish. Delivered only when agent has no more tool calls.
-  - `"nextTurn"` - Queued for next user prompt. Does not interrupt or trigger anything.
+  - `"nextTurn"` - Stages context separately for the next prepared prompt. Never triggers inference by itself. This bypasses the held FIFO, its previews and counts, and survives dequeue and `clear_queue`. Even hidden context can enter that later prompt after a model or provider change. Session replacement drops it without a held discard count.
 - `triggerTurn: true` - If agent is idle, trigger an LLM response immediately. Only applies to `"steer"` and `"followUp"` modes (ignored for `"nextTurn"`). Without it, an idle session stores the message without starting a turn.
 - `triggerTurn: false` while streaming - The message is not steered or queued as a follow-up; it is appended after the current turn ends.
+
+With a provider that implements [`pendingToolContinuation`](custom-provider.md#continue-a-native-prompt-across-pi-tools), a tool-result continuation is not a new input boundary. Pending messages show steering, follow-ups and their non-triggering context in receipt order, not explicit `nextTurn` entries. If the native turn fails or is aborted, Pi does not retry it or invoke `agent_before_settle` to restart it. Unsent input stays in memory. While [held and idle](custom-provider.md#after-an-interruption-with-held-input), custom notifications on `steer` and `followUp` join that FIFO. Omitting `triggerTurn` then means non-triggering context, unlike during streaming. Even `triggerTurn: true` cannot start inference while held. Acceptance is not a `message_end` delivery receipt. Notices in that held FIFO are never subsequently delivered: clearing discards them, dequeue restores only user text, and a crash can lose them. Clearing does not repair a poisoned agy session.
 
 ### pi.sendUserMessage(content, options?)
 
@@ -1692,7 +1694,7 @@ pi.sendUserMessage("/review src/index.ts", { expandPromptTemplates: true });
   - `"followUp"` - Waits for agent to finish all tools
 - `expandPromptTemplates` - Dispatch extension commands and expand skill commands and prompt templates. Defaults to `false`.
 
-When not streaming, the message is sent immediately and triggers a new turn. When streaming without `deliverAs`, the message is rejected and Pi reports an extension error.
+When not streaming, the message normally triggers a new turn. While native input is held after interruption, `pi.sendUserMessage()` instead reports `extension_error` (`send_user_message`); it does not enqueue a prompt. Direct `AgentSession.steer()` and `followUp()` can still queue text without dispatch. When streaming without `deliverAs`, the message is rejected and Pi reports an extension error.
 
 See [send-user-message.ts](../examples/extensions/send-user-message.ts) for a complete example.
 
@@ -1941,7 +1943,7 @@ Typical `sourceInfo` values:
 
 ### pi.setModel(model)
 
-Set the model for the current session. The change is recorded in session history and restored when that session is resumed, but it does not change the configured `defaultProvider` or `defaultModel` used by new sessions. Returns `false` if authentication is not configured for the model's provider. See [models.md](models.md) for configuring custom models.
+Set the model for the current session. The change is recorded in session history and restored when that session is resumed, but it does not change the configured `defaultProvider` or `defaultModel` used by new sessions. Returns `false` if authentication is not configured for the model's provider. If a provider with `pendingToolContinuation` owns the active run, an authenticated `setModel()` call rejects the promise without changing the selection, even for the current model. Await or return the promise so the caller can handle the refusal. Wait for settlement before switching. See [models.md](models.md) for configuring custom models.
 
 ```typescript
 const model = ctx.modelRegistry.find("anthropic", "claude-sonnet-4-5");
@@ -1957,7 +1959,7 @@ if (model) {
 
 Get the current thinking level. Level is clamped to model capabilities (non-reasoning models always use "off"). Changes emit `thinking_level_select`.
 
-`pi.setThinkingLevel()` changes the thinking level for the current session. The change is recorded in session history and restored when that session is resumed, but it does not change the configured default used by new sessions.
+`pi.setThinkingLevel()` changes the thinking level for the current session. The change is recorded in session history and restored when that session is resumed, but it does not change the configured default used by new sessions. During an opted-in native run it throws synchronously if the effective level would change. A no-op is allowed. Wait for settlement to change levels. Interactive Pi reports synchronous shortcut failures and returned promise rejections. A throwing synchronous `ctx.ui.onTerminalInput` listener is reported and does not consume or transform the key.
 
 ```typescript
 const current = pi.getThinkingLevel();  // "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
